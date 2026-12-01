@@ -42,6 +42,12 @@ var (
 	ErrUnknownKDF  = errors.New("suite: kdf is not implemented")
 	ErrUnknownAEAD = errors.New("suite: aead is not implemented")
 	ErrKeySize     = errors.New("suite: key length does not match the named aead")
+	// ErrIncompleteKDF and ErrIncompleteAEAD report a backend that registered
+	// a name without every member of its family. That is a build defect
+	// rather than anything a peer did, so it is reported at resolution and
+	// never reached on a packet path.
+	ErrIncompleteKDF  = errors.New("suite: kdf is registered without its whole family")
+	ErrIncompleteAEAD = errors.New("suite: aead is registered without its whole family")
 )
 
 // KEX is the key exchange of a suite.
@@ -91,10 +97,39 @@ type Suite struct {
 	// HMAC. Reconstructing HMAC around a hash would move an approved
 	// algorithm out of whichever module computes the hash, so the backend
 	// supplies it whole.
+	//
+	// This is the KDF's HMAC and nothing else. The mac1 and mac2 fields are
+	// NewMAC, which is a different primitive in at least one suite.
 	NewHMAC func(key []byte) (hash.Hash, error)
+	// NewMAC constructs the keyed MAC that fills the mac1 and mac2 fields.
+	//
+	// Separate from NewHMAC because stock WireGuard's two differ: its key
+	// derivation is HMAC-BLAKE2s, and its mac1 is keyed BLAKE2s truncated to
+	// 128 bits, which is not an HMAC at all. Every suite wolfGuard has
+	// shipped uses one primitive for both, so one field served until a suite
+	// needed two, and NewHMAC cannot be the one that moves: KDF1, KDF2 and
+	// KDF3 are HKDF over it.
+	NewMAC func(key []byte) (hash.Hash, error)
+	// MACSize is the length of the mac1 and mac2 fields, and therefore of
+	// NewMAC's output.
+	//
+	// Not derivable from the hash. Stock WireGuard hashes to 32 bytes and
+	// MACs to 16; every wolfGuard suite uses the hash's full output. Reading
+	// it off the hash is what makes this build frame a 180 byte initiation
+	// where stock frames 148.
+	MACSize int
 	// NewAEAD constructs the suite's AEAD from a key of AEADKeySize bytes.
 	NewAEAD func(key []byte) (cipher.AEAD, error)
-	// AEADKeySize is the AEAD's key length in bytes.
+	// NewCookieAEAD constructs the AEAD that seals a cookie reply, from a key
+	// of AEADKeySize bytes.
+	//
+	// Usually the same construction as NewAEAD, and in every wolfGuard suite
+	// it is. Stock WireGuard is the exception that makes it a field: its
+	// handshake AEAD is ChaCha20-Poly1305 with a 12 byte nonce, while its
+	// cookie reply is XChaCha20-Poly1305 with 24, which is why a stock cookie
+	// reply is 64 bytes and not 52.
+	NewCookieAEAD func(key []byte) (cipher.AEAD, error)
+	// AEADKeySize is the AEAD's key length in bytes. Both AEADs take it.
 	AEADKeySize int
 	// KEX is the key exchange.
 	KEX KEX
@@ -125,27 +160,65 @@ func RegisterKEX(name string, k KEX) {
 	kexByName[name] = k
 }
 
-// RegisterKDF installs a hash and its HMAC under a canonical KDF name,
-// replacing any existing entry.
+// KDF is the keyed-hash family a KDF name selects.
 //
-// Both come from one call because they are one primitive family: a backend that
-// supplies SHA-256 must supply HMAC-SHA-256, or the handshake would mix a hash
-// from one implementation with a MAC from another.
-func RegisterKDF(name string, newHash func() hash.Hash, newHMAC func(key []byte) (hash.Hash, error)) {
-	tablesMu.Lock()
-	defer tablesMu.Unlock()
-	kdfByName[name] = kdfSpec{newHash: newHash, newHMAC: newHMAC}
+// All four come from one registration because they are one family: a backend
+// that supplies SHA-256 must supply HMAC-SHA-256, or the handshake would mix a
+// hash from one implementation with a MAC from another. The name has three
+// fields and there is no fourth for a MAC, so the MAC belongs to whichever
+// field names a keyed hash, which is this one.
+//
+// NewMAC and MACSize are stated rather than defaulted. For every suite
+// wolfGuard ships they are NewHMAC and the hash's size, and writing that out
+// at each registration is the point: it was being assumed, and the assumption
+// is what frames a 180 byte initiation where stock frames 148.
+type KDF struct {
+	// NewHash is the suite's hash.
+	NewHash func() hash.Hash
+	// NewHMAC is the HMAC the key derivation is built from.
+	NewHMAC func(key []byte) (hash.Hash, error)
+	// NewMAC is the keyed MAC that fills mac1 and mac2.
+	NewMAC func(key []byte) (hash.Hash, error)
+	// MACSize is the length of NewMAC's output, and of the two MAC fields.
+	MACSize int
 }
 
-// RegisterAEAD installs an AEAD constructor under a canonical AEAD name,
-// replacing any existing entry.
+// AEAD is the cipher family an AEAD name selects.
 //
-// keySize is enforced on every construction, so an implementation cannot be
-// driven with a key length its name does not describe.
-func RegisterAEAD(name string, keySize int, newAEAD func(key []byte) (cipher.AEAD, error)) {
+// NewCookie is stated rather than defaulted to New for the same reason: in
+// every wolfGuard suite the two are the same construction, and in stock
+// WireGuard they are not.
+type AEAD struct {
+	// KeySize is the key length both constructors take.
+	KeySize int
+	// New constructs the handshake and transport AEAD.
+	New func(key []byte) (cipher.AEAD, error)
+	// NewCookie constructs the AEAD that seals a cookie reply.
+	NewCookie func(key []byte) (cipher.AEAD, error)
+}
+
+// RegisterKDF installs a keyed-hash family under a canonical KDF name,
+// replacing any existing entry.
+func RegisterKDF(name string, k KDF) {
 	tablesMu.Lock()
 	defer tablesMu.Unlock()
-	aeadByName[name] = aeadSpec{keySize: keySize, new: exactKey(keySize, newAEAD)}
+	kdfByName[name] = k
+}
+
+// RegisterAEAD installs a cipher family under a canonical AEAD name, replacing
+// any existing entry.
+//
+// KeySize is enforced on every construction of either AEAD, so an
+// implementation cannot be driven with a key length its name does not
+// describe.
+func RegisterAEAD(name string, a AEAD) {
+	tablesMu.Lock()
+	defer tablesMu.Unlock()
+	aeadByName[name] = AEAD{
+		KeySize:   a.KeySize,
+		New:       exactKey(a.KeySize, a.New),
+		NewCookie: exactKey(a.KeySize, a.NewCookie),
+	}
 }
 
 // kexByName, hashByName and aeadByName are the dispatch tables. Keys are
@@ -163,19 +236,9 @@ func RegisterAEAD(name string, keySize int, newAEAD func(key []byte) (cipher.AEA
 // binary, and Resolve reports ErrUnknownKEX, ErrUnknownKDF or ErrUnknownAEAD.
 var (
 	kexByName  = map[string]KEX{}
-	kdfByName  = map[string]kdfSpec{}
-	aeadByName = map[string]aeadSpec{}
+	kdfByName  = map[string]KDF{}
+	aeadByName = map[string]AEAD{}
 )
-
-type kdfSpec struct {
-	newHash func() hash.Hash
-	newHMAC func(key []byte) (hash.Hash, error)
-}
-
-type aeadSpec struct {
-	keySize int
-	new     func(key []byte) (cipher.AEAD, error)
-}
 
 // exactKey binds a constructor to one key length.
 //
@@ -213,12 +276,27 @@ func Resolve(kex, kdf, aead string) (*Suite, error) {
 	if !ok {
 		return nil, fmt.Errorf("%q: %w", aead, ErrUnknownAEAD)
 	}
+
+	// A registration missing a member is rejected here rather than at the
+	// first handshake that needs it. NewMAC and MACSize are the two a backend
+	// written before they existed would leave out, and a nil NewMAC would
+	// panic inside a mac1 computation on an unauthenticated packet.
+	if k.NewHash == nil || k.NewHMAC == nil || k.NewMAC == nil || k.MACSize <= 0 {
+		return nil, fmt.Errorf("%q registered with mac size %d: %w", kdf, k.MACSize, ErrIncompleteKDF)
+	}
+	if a.New == nil || a.NewCookie == nil || a.KeySize <= 0 {
+		return nil, fmt.Errorf("%q registered with key size %d: %w", aead, a.KeySize, ErrIncompleteAEAD)
+	}
+
 	return &Suite{
-		NewHash:     k.newHash,
-		NewHMAC:     k.newHMAC,
-		NewAEAD:     a.new,
-		AEADKeySize: a.keySize,
-		KEX:         kx,
+		NewHash:       k.NewHash,
+		NewHMAC:       k.NewHMAC,
+		NewMAC:        k.NewMAC,
+		MACSize:       k.MACSize,
+		NewAEAD:       a.New,
+		NewCookieAEAD: a.NewCookie,
+		AEADKeySize:   a.KeySize,
+		KEX:           kx,
 	}, nil
 }
 

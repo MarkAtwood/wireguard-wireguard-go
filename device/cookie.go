@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/suite"
-	"golang.zx2c4.com/wireguard/wire"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 )
@@ -91,9 +90,12 @@ func (c *cookieKeyCache) derive(s *suite.Suite) (*cookieKeys, error) {
 		return nil, fmt.Errorf("the suite's aead key length is %d: %w", s.AEADKeySize, errKeySize)
 	}
 
-	macSize := s.NewHash().Size()
+	// From the suite rather than from its hash. Stock WireGuard hashes to 32
+	// bytes and fills its MAC fields with 16, so reading the field width off
+	// the hash is only right for the suites that happen to agree.
+	macSize := s.MACSize
 	if macSize <= 0 {
-		return nil, fmt.Errorf("the suite's hash is %d bytes: %w", macSize, errKeySize)
+		return nil, fmt.Errorf("the suite's mac is %d bytes: %w", macSize, errKeySize)
 	}
 
 	mac1Key, err := cookieLabelHash(s, WGLabelMAC1, c.pk)
@@ -140,8 +142,13 @@ func cookieLabelHash(s *suite.Suite, label string, pk NoisePublicKey) ([]byte, e
 }
 
 // suiteMAC computes the suite's keyed MAC over in.
+//
+// NewMAC, not NewHMAC. These are the mac1, mac2 and cookie MACs, and in stock
+// WireGuard they are keyed BLAKE2s-128 while the key derivation is
+// HMAC-BLAKE2s. Using NewHMAC here would compute a correct MAC of the wrong
+// construction, and the only symptom would be a peer rejecting mac1.
 func suiteMAC(s *suite.Suite, key, in []byte) ([]byte, error) {
-	h, err := s.NewHMAC(key)
+	h, err := s.NewMAC(key)
 	if err != nil {
 		return nil, fmt.Errorf("keying the cookie mac: %w", err)
 	}
@@ -190,7 +197,9 @@ type CookieGenerator struct {
 	sync.RWMutex
 	keyCache cookieKeyCache
 	mac2     struct {
-		cookie      [wire.CookieSize]byte
+		// cookie is MAC-sized, so it is a slice rather than an array, for
+		// the same reason lastMAC1 is: the length is the suite's.
+		cookie      []byte
 		cookieSet   time.Time
 		hasLastMAC1 bool
 		// lastMAC1 is hash-sized, so it is a slice rather than an array.
@@ -212,7 +221,7 @@ func (st *CookieChecker) Init(pk NoisePublicKey) {
 // taken to derive, and the lookup is repeated under it because another
 // goroutine may have derived the same suite's keys in between.
 func (st *CookieChecker) keys(s *suite.Suite) (*cookieKeys, error) {
-	if s == nil || s.NewHash == nil || s.NewHMAC == nil {
+	if s == nil || s.NewHash == nil || s.NewMAC == nil || s.NewCookieAEAD == nil {
 		return nil, errNoSuite
 	}
 
@@ -236,16 +245,13 @@ func (st *CookieChecker) keys(s *suite.Suite) (*cookieKeys, error) {
 //
 // The caller holds st's lock. The secret rotates, and a cookie computed partly
 // before and partly after a rotation would verify against neither.
+// A cookie is a whole MAC output, not a truncation of one. This used to cut it
+// to a fixed 32 bytes, which is right only for the suites whose MAC happens to
+// be 32: it made a SHA-384 cookie 32 bytes where the kernel's is 48, and would
+// have made a stock WireGuard cookie 32 where stock's is 16, framing an 80 byte
+// cookie reply against stock's 64.
 func (st *CookieChecker) cookie(s *suite.Suite, src []byte) ([]byte, error) {
-	mac, err := suiteMAC(s, st.mac2.secret[:], src)
-	if err != nil {
-		return nil, err
-	}
-	if len(mac) < wire.CookieSize {
-		return nil, fmt.Errorf("the suite's mac is %d bytes, the cookie is %d: %w",
-			len(mac), wire.CookieSize, errKeySize)
-	}
-	return mac[:wire.CookieSize], nil
+	return fieldMAC(s, st.mac2.secret[:], src, s.MACSize)
 }
 
 // CheckMAC1 holds no lock of its own. The mac1 key used to be mutable state of
@@ -358,7 +364,7 @@ func (st *CookieChecker) CreateReply(
 	 * reason the handshake and the transport phase are: a suite that names a
 	 * cipher has to be the cipher that runs. The nonce is the AEAD's own
 	 * length, which is what makes a reply's size follow the suite. */
-	aead, err := s.NewAEAD(keys.encryption)
+	aead, err := s.NewCookieAEAD(keys.encryption)
 	if err != nil {
 		return nil, fmt.Errorf("constructing the cookie cipher: %w", err)
 	}
@@ -397,7 +403,7 @@ func (st *CookieGenerator) Init(pk NoisePublicKey) {
 // keys returns the keys for s, deriving them the first time s is seen. It locks
 // as CookieChecker.keys does.
 func (st *CookieGenerator) keys(s *suite.Suite) (*cookieKeys, error) {
-	if s == nil || s.NewHash == nil || s.NewHMAC == nil {
+	if s == nil || s.NewHash == nil || s.NewMAC == nil || s.NewCookieAEAD == nil {
 		return nil, errNoSuite
 	}
 
@@ -430,7 +436,7 @@ func (st *CookieGenerator) ConsumeReply(s *suite.Suite, msg *MessageCookieReply)
 		return false
 	}
 
-	aead, err := s.NewAEAD(keys.encryption)
+	aead, err := s.NewCookieAEAD(keys.encryption)
 	if err != nil {
 		return false
 	}
@@ -445,12 +451,14 @@ func (st *CookieGenerator) ConsumeReply(s *suite.Suite, msg *MessageCookieReply)
 	if err != nil {
 		return false
 	}
-	if len(cookie) != wire.CookieSize {
+	if len(cookie) != s.MACSize {
 		return false
 	}
 
 	st.mac2.cookieSet = time.Now()
-	copy(st.mac2.cookie[:], cookie)
+	// Replaced rather than copied into: the slice is MAC-sized, and a device
+	// that accepts two suites can hold cookies of two lengths over its life.
+	st.mac2.cookie = cookie
 	return true
 }
 
@@ -472,15 +480,17 @@ func (st *CookieGenerator) ConsumeReply(s *suite.Suite, msg *MessageCookieReply)
 // was never sent, which costs one cookie reply that fails to decrypt and a
 // handshake retry.
 //
-// It is specifically NOT safe to argue that a failing mac2 would have failed as
-// mac1 first. The two differ in exactly the thing that can fail: mac1 is keyed
-// with the full digest, so hash-sized, while mac2 is keyed with the cookie,
-// which is always wire.CookieSize, and keying is the only real failure source in
-// fieldMAC, since hash.Hash.Write does not error and both calls check against
-// the same length. For the legacy suite both keys are 32 bytes and the two
-// calls are equivalent; under SHA-384 they are 48 and 32, so a backend
-// enforcing a minimum HMAC key length would accept the first and refuse the
-// second.
+// It used NOT to be safe to argue that a failing mac2 would have failed as
+// mac1 first, because the two were keyed differently: mac1 with the full
+// digest, so hash-sized, and mac2 with the cookie, which was a fixed 32. Under
+// SHA-384 that made them 48 and 32, so a backend enforcing a minimum key
+// length could accept the first and refuse the second.
+//
+// The cookie is now a whole MAC output, so both keys are MAC-sized in every
+// suite and the asymmetry is gone. The argument is still not leaned on: keying
+// is the only real failure source in fieldMAC, since hash.Hash.Write does not
+// error and both calls check against the same length, and a backend is free to
+// fail for its own reasons.
 func (st *CookieGenerator) AddMacs(s *suite.Suite, msg []byte) error {
 	keys, err := st.keys(s)
 	if err != nil {

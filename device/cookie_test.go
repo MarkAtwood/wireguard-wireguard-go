@@ -315,7 +315,11 @@ func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 		wantNonce int
 	}{
 		{"deployed", LegacyHandshakeName, 72, 16},
-		{"chacha20", chachaSuiteName, 68, 12},
+		// 96 = 4 + 4 + 24 + (48 + 16). The nonce is 24 because a cookie reply
+		// is sealed with XChaCha20-Poly1305 where the handshake uses
+		// ChaCha20-Poly1305 at 12, and the cookie is 48 because it is a MAC
+		// output and this suite's MAC is SHA-384.
+		{"chacha20", chachaSuiteName, 96, 24},
 	} {
 		t.Run(c.label, func(t *testing.T) {
 			s, layout := testSuite(t, c.name)
@@ -343,7 +347,7 @@ func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 				t.Fatalf("CreateReply: %v", err)
 			}
 			if got := len(reply.Nonce); got != c.wantNonce {
-				t.Errorf("the reply's nonce is %d bytes, the suite's aead takes %d", got, c.wantNonce)
+				t.Errorf("the reply's nonce is %d bytes, the suite's COOKIE aead takes %d", got, c.wantNonce)
 			}
 
 			packet, err := layout.AppendCookieReply(nil, reply)
@@ -377,17 +381,28 @@ func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 		})
 	}
 
-	/* The two AES suites frame identical 72 byte replies, so nothing about the
-	 * packet separates them. What separates them is the encryption key, which
-	 * is derived with the suite's own hash. This is the case that makes routing
-	 * a reply by its length impossible and routing it by index necessary. */
-	t.Run("identically framed replies do not open under each other", func(t *testing.T) {
+	/* A reply sealed under one suite must not open under another. What
+	 * separates them is the encryption key, derived with the suite's own hash,
+	 * and that is why a reply is routed by the index it carries rather than by
+	 * anything suite-dependent in the packet.
+	 *
+	 * This case used to require the two suites to frame IDENTICAL replies, on
+	 * the grounds that a length collision is what makes routing by length
+	 * impossible. That precondition can no longer be met and the requirement
+	 * is dropped rather than worked around: once the cookie follows the MAC,
+	 * every registered KDF gives a different MAC length, 32, 48 and 16, so no
+	 * two suites frame the same reply at all. Legacy is 72, SHA-384 is 88 and
+	 * stock is 64.
+	 *
+	 * Routing by index stays right, and is NOT merely belt and braces. The
+	 * uniqueness above is a coincidence of the primitives registered today,
+	 * not a property of the protocol: two suites differing only in key
+	 * exchange would frame identical replies, since a public key does not
+	 * appear in one. Depending on the coincidence is the guessing this design
+	 * removed. */
+	t.Run("a reply does not open under another suite", func(t *testing.T) {
 		a, aLayout := testSuite(t, LegacyHandshakeName)
-		b, bLayout := testSuite(t, sha384SuiteName)
-		if aLayout.CookieReplySize() != bLayout.CookieReplySize() {
-			t.Fatalf("the suites frame %d and %d byte replies, so this is not the case being tested",
-				aLayout.CookieReplySize(), bLayout.CookieReplySize())
-		}
+		b, _ := testSuite(t, sha384SuiteName)
 
 		var (
 			generator CookieGenerator
@@ -406,7 +421,7 @@ func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 		}
 
 		if generator.ConsumeReply(b, reply) {
-			t.Error("a reply sealed under one suite opened under another of identical framing")
+			t.Error("a reply sealed under one suite opened under another")
 		}
 		if !generator.ConsumeReply(a, reply) {
 			t.Error("the same reply did not open under its own suite either, so the check above proves nothing")

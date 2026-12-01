@@ -51,13 +51,44 @@ func Register() {
 	suite.RegisterKEX(NameP256, P256KEX())
 	suite.RegisterKEX(NameP384, P384KEX())
 
-	suite.RegisterKDF(NameHKDFSHA256, sha256.New, hmacOver(sha256.New))
-	suite.RegisterKDF(NameHKDFSHA384, sha512.New384, hmacOver(sha512.New384))
-	suite.RegisterKDF(NameHKDFBLAKE2s256, newBLAKE2s, hmacOver(newBLAKE2s))
+	// The SHA families use one primitive for both MAC roles, at the hash's
+	// full width, which is what every deployed wolfGuard suite does.
+	suite.RegisterKDF(NameHKDFSHA256, suite.KDF{
+		NewHash: sha256.New,
+		NewHMAC: hmacOver(sha256.New),
+		NewMAC:  hmacOver(sha256.New),
+		MACSize: sha256.Size,
+	})
+	suite.RegisterKDF(NameHKDFSHA384, suite.KDF{
+		NewHash: sha512.New384,
+		NewHMAC: hmacOver(sha512.New384),
+		NewMAC:  hmacOver(sha512.New384),
+		MACSize: sha512.Size384,
+	})
+	// BLAKE2s is the family where the two roles diverge, and the only one.
+	// Stock WireGuard derives keys with HMAC-BLAKE2s and fills mac1 and mac2
+	// with keyed BLAKE2s truncated to 128 bits, which is a different
+	// construction and not an HMAC. x/crypto exposes it directly as New128
+	// with a key, so nothing here has to build it.
+	suite.RegisterKDF(NameHKDFBLAKE2s256, suite.KDF{
+		NewHash: newBLAKE2s,
+		NewHMAC: hmacOver(newBLAKE2s),
+		NewMAC:  newBLAKE2s128Keyed,
+		MACSize: blake2s.Size128,
+	})
 
-	suite.RegisterAEAD(NameAEADAES128GCM, 16, newAESGCM)
-	suite.RegisterAEAD(NameAEADAES256GCM, 32, newAESGCM)
-	suite.RegisterAEAD(NameAEADChaCha20Poly1305, 32, chacha20poly1305.New)
+	suite.RegisterAEAD(NameAEADAES128GCM, suite.AEAD{
+		KeySize: 16, New: newAESGCM, NewCookie: newAESGCM,
+	})
+	suite.RegisterAEAD(NameAEADAES256GCM, suite.AEAD{
+		KeySize: 32, New: newAESGCM, NewCookie: newAESGCM,
+	})
+	// The cookie reply is XChaCha20, not ChaCha20. Stock WireGuard seals it
+	// with a 24 byte nonce while its handshake AEAD takes 12, which is what
+	// makes a stock cookie reply 64 bytes.
+	suite.RegisterAEAD(NameAEADChaCha20Poly1305, suite.AEAD{
+		KeySize: 32, New: chacha20poly1305.New, NewCookie: chacha20poly1305.NewX,
+	})
 }
 
 // hmacOver builds an HMAC constructor from a hash constructor.
@@ -78,6 +109,19 @@ func newBLAKE2s() hash.Hash {
 		panic("suitestd: blake2s.New256(nil) cannot fail: " + err.Error())
 	}
 	return h
+}
+
+// newBLAKE2s128Keyed is stock WireGuard's mac1 and mac2 primitive: BLAKE2s
+// keyed with the MAC key, producing 128 bits.
+//
+// Not an HMAC. BLAKE2 takes a key natively, which is why stock uses it here
+// and HMAC-BLAKE2s only inside its key derivation.
+func newBLAKE2s128Keyed(key []byte) (hash.Hash, error) {
+	h, err := blake2s.New128(key)
+	if err != nil {
+		return nil, fmt.Errorf("blake2s-128 keyed with %d bytes: %w", len(key), err)
+	}
+	return h, nil
 }
 
 func newAESGCM(key []byte) (cipher.AEAD, error) {

@@ -6,7 +6,6 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
-	"hash"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/initialstate"
@@ -31,22 +30,22 @@ func lookupKEX(t *testing.T, name string) suite.KEX {
 	return s.KEX
 }
 
-func lookupAEAD(t *testing.T, name string) (keySize int, newAEAD func(key []byte) (cipher.AEAD, error)) {
+func lookupAEAD(t *testing.T, name string) suite.AEAD {
 	t.Helper()
 	s, err := suite.Resolve(NameP256, NameHKDFSHA256, name)
 	if err != nil {
 		t.Fatalf("resolving aead %q: %v", name, err)
 	}
-	return s.AEADKeySize, s.NewAEAD
+	return suite.AEAD{KeySize: s.AEADKeySize, New: s.NewAEAD, NewCookie: s.NewCookieAEAD}
 }
 
-func lookupKDF(t *testing.T, name string) (func() hash.Hash, func(key []byte) (hash.Hash, error)) {
+func lookupKDF(t *testing.T, name string) suite.KDF {
 	t.Helper()
 	s, err := suite.Resolve(NameP256, name, NameAEADAES256GCM)
 	if err != nil {
 		t.Fatalf("resolving kdf %q: %v", name, err)
 	}
-	return s.NewHash, s.NewHMAC
+	return suite.KDF{NewHash: s.NewHash, NewHMAC: s.NewHMAC, NewMAC: s.NewMAC, MACSize: s.MACSize}
 }
 
 // allKEXNames is the set this package registers, for tests that used to
@@ -188,7 +187,8 @@ func TestAEADAgreesWithIndependentImplementation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			keySize, newAEAD := lookupAEAD(t, tt.aead)
+			fam := lookupAEAD(t, tt.aead)
+			keySize, newAEAD := fam.KeySize, fam.New
 			if keySize != tt.wantKeySize {
 				t.Errorf("keySize = %d, want %d", keySize, tt.wantKeySize)
 			}
@@ -229,7 +229,8 @@ func TestAEADEnforcesItsKeyLength(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			keySize, newAEAD := lookupAEAD(t, tt.aead)
+			fam := lookupAEAD(t, tt.aead)
+			keySize, newAEAD := fam.KeySize, fam.New
 			if keySize != tt.keySize {
 				t.Fatalf("keySize = %d, want %d", keySize, tt.keySize)
 			}
@@ -429,20 +430,29 @@ func TestRegisterHashAndAEADSubstituteBackends(t *testing.T) {
 		aeadName = "AEAD_AES_256_GCM"
 	)
 
-	origHash, origHMAC := lookupKDF(t, kdfName)
-	origKeySize, origAEAD := lookupAEAD(t, aeadName)
+	origKDF := lookupKDF(t, kdfName)
+	origAEAD := lookupAEAD(t, aeadName)
 	t.Cleanup(func() {
-		suite.RegisterKDF(kdfName, origHash, origHMAC)
-		suite.RegisterAEAD(aeadName, origKeySize, origAEAD)
+		suite.RegisterKDF(kdfName, origKDF)
+		suite.RegisterAEAD(aeadName, origAEAD)
 	})
 
 	// A stand-in hash with a different digest size proves the suite uses the
 	// registered constructor rather than a hardwired one.
-	suite.RegisterKDF(kdfName, sha512.New, hmacOver(sha512.New))
+	suite.RegisterKDF(kdfName, suite.KDF{
+		NewHash: sha512.New,
+		NewHMAC: hmacOver(sha512.New),
+		NewMAC:  hmacOver(sha512.New),
+		MACSize: sha512.Size,
+	})
 	// A stand-in AEAD that refuses to construct proves the same for the AEAD,
 	// and that the key-length guard still wraps a registered implementation.
 	sentinel := errors.New("stand-in aead")
-	suite.RegisterAEAD(aeadName, 32, func(key []byte) (cipher.AEAD, error) { return nil, sentinel })
+	suite.RegisterAEAD(aeadName, suite.AEAD{
+		KeySize:   32,
+		New:       func(key []byte) (cipher.AEAD, error) { return nil, sentinel },
+		NewCookie: func(key []byte) (cipher.AEAD, error) { return nil, sentinel },
+	})
 
 	s, err := suite.Resolve("P-256", kdfName, aeadName)
 	if err != nil {

@@ -84,9 +84,31 @@ func wcErr(op string, ret int) error {
 // Call it once, before any suite is resolved.
 func Register() {
 	suite.RegisterKEX(NameP256, P256{})
-	suite.RegisterKDF(NameHKDFSHA256, NewSHA256, newHMAC(wolfSSL.WC_SHA256, sha256Size))
-	suite.RegisterKDF(NameHKDFSHA384, NewSHA384, newHMAC(wolfSSL.WC_SHA384, sha384Size))
-	suite.RegisterAEAD(NameAESGCM256, aesGCM256KeySize, NewAESGCM)
+	// Both MAC roles are the same HMAC at the hash's full width, which is
+	// what deployed wolfGuard does and what keeps mac1 and mac2 the length
+	// every peer in the field expects. A suite whose MAC is narrower than its
+	// hash, as stock WireGuard's is, cannot be served from this backend
+	// anyway: none of its three primitives is FIPS approved.
+	suite.RegisterKDF(NameHKDFSHA256, suite.KDF{
+		NewHash: NewSHA256,
+		NewHMAC: newHMAC(wolfSSL.WC_SHA256, sha256Size),
+		NewMAC:  newHMAC(wolfSSL.WC_SHA256, sha256Size),
+		MACSize: sha256Size,
+	})
+	suite.RegisterKDF(NameHKDFSHA384, suite.KDF{
+		NewHash: NewSHA384,
+		NewHMAC: newHMAC(wolfSSL.WC_SHA384, sha384Size),
+		NewMAC:  newHMAC(wolfSSL.WC_SHA384, sha384Size),
+		MACSize: sha384Size,
+	})
+	// One construction for both AEAD roles: deployed wolfGuard seals a cookie
+	// reply with the same AES-GCM, at the same 16 byte nonce, as the
+	// handshake.
+	suite.RegisterAEAD(NameAESGCM256, suite.AEAD{
+		KeySize:   aesGCM256KeySize,
+		New:       NewAESGCM,
+		NewCookie: NewAESGCM,
+	})
 }
 
 /* ---------- SHA-256 ---------- */

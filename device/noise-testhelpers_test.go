@@ -87,7 +87,14 @@ func testLegacySuite(tb testing.TB) *suite.Suite {
 // algorithms absent rather than merely refused.
 func registerChaCha20ForTest(tb testing.TB) {
 	tb.Helper()
-	suite.RegisterAEAD(suitestd.NameAEADChaCha20Poly1305, chacha20poly1305.KeySize, chacha20poly1305.New)
+	// NewX for the cookie, matching stock WireGuard: its cookie reply is
+	// XChaCha20-Poly1305 at a 24 byte nonce while its handshake AEAD is
+	// ChaCha20-Poly1305 at 12.
+	suite.RegisterAEAD(suitestd.NameAEADChaCha20Poly1305, suite.AEAD{
+		KeySize:   chacha20poly1305.KeySize,
+		New:       chacha20poly1305.New,
+		NewCookie: chacha20poly1305.NewX,
+	})
 }
 
 // transportRoundTrip pushes one packet through a session in one direction,

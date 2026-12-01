@@ -74,8 +74,8 @@ func clearTables() {
 	tablesMu.Lock()
 	defer tablesMu.Unlock()
 	kexByName = map[string]KEX{}
-	kdfByName = map[string]kdfSpec{}
-	aeadByName = map[string]aeadSpec{}
+	kdfByName = map[string]KDF{}
+	aeadByName = map[string]AEAD{}
 }
 
 // registerStubs installs a complete stub backend for one test and clears it
@@ -84,11 +84,16 @@ func registerStubs(t *testing.T) {
 	t.Helper()
 	clearTables()
 	RegisterKEX("P-256", stubKEX{pubLen: 65, privLen: 32})
-	RegisterKDF("HKDF-SHA-256",
-		func() hash.Hash { return stubHash{n: 32} },
-		func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil })
-	RegisterAEAD("AEAD_AES_256_GCM", 32, func(key []byte) (cipher.AEAD, error) {
-		return stubAEAD{overhead: 16}, nil
+	RegisterKDF("HKDF-SHA-256", KDF{
+		NewHash: func() hash.Hash { return stubHash{n: 32} },
+		NewHMAC: func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil },
+		NewMAC:  func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil },
+		MACSize: 32,
+	})
+	RegisterAEAD("AEAD_AES_256_GCM", AEAD{
+		KeySize:   32,
+		New:       func(key []byte) (cipher.AEAD, error) { return stubAEAD{overhead: 16}, nil },
+		NewCookie: func(key []byte) (cipher.AEAD, error) { return stubAEAD{overhead: 16}, nil },
 	})
 	t.Cleanup(clearTables)
 }
@@ -273,13 +278,18 @@ func TestAEADKeyLengthGuardAppliesToEveryBackend(t *testing.T) {
 	clearTables()
 	t.Cleanup(clearTables)
 	RegisterKEX("P-256", stubKEX{pubLen: 65, privLen: 32})
-	RegisterKDF("HKDF-SHA-256",
-		func() hash.Hash { return stubHash{n: 32} },
-		func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil })
+	RegisterKDF("HKDF-SHA-256", KDF{
+		NewHash: func() hash.Hash { return stubHash{n: 32} },
+		NewHMAC: func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil },
+		NewMAC:  func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil },
+		MACSize: 32,
+	})
 
 	// A constructor that would accept any key length at all.
-	RegisterAEAD("AEAD_AES_256_GCM", 32, func(key []byte) (cipher.AEAD, error) {
-		return stubAEAD{overhead: 16}, nil
+	RegisterAEAD("AEAD_AES_256_GCM", AEAD{
+		KeySize:   32,
+		New:       func(key []byte) (cipher.AEAD, error) { return stubAEAD{overhead: 16}, nil },
+		NewCookie: func(key []byte) (cipher.AEAD, error) { return stubAEAD{overhead: 16}, nil },
 	})
 
 	s, err := Resolve("P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM")

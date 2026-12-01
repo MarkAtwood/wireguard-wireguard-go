@@ -57,11 +57,17 @@ type Layout struct {
 	PublicKeySize int
 	AEADOverhead  int
 	MACSize       int
-	// AEADNonceSize is the nonce length of the suite's AEAD. The cookie reply
-	// is the only message that carries a nonce on the wire: the handshake's
-	// AEAD invocations use an all-zero nonce, since every handshake key is used
-	// once, and the transport phase derives its nonce from the counter.
-	AEADNonceSize int
+	// CookieNonceSize is the nonce length of the suite's COOKIE AEAD, which is
+	// not always the handshake AEAD's.
+	//
+	// The cookie reply is the only message carrying a nonce on the wire: the
+	// handshake's AEAD invocations use an all-zero nonce, since every
+	// handshake key is used once, and the transport phase derives its nonce
+	// from the counter. So this field was named for the handshake AEAD while
+	// only ever describing the cookie's, which is harmless until a suite
+	// whose two differ. Stock WireGuard is one: ChaCha20-Poly1305 at 12 bytes
+	// for the handshake, XChaCha20-Poly1305 at 24 for the cookie reply.
+	CookieNonceSize int
 }
 
 // LayoutFor derives the layout from a resolved suite.
@@ -73,21 +79,46 @@ func LayoutFor(s *suite.Suite) (Layout, error) {
 	if s == nil {
 		return Layout{}, fmt.Errorf("nil suite: %w", ErrLayout)
 	}
+	// Every function field is checked before any is called. A Suite from
+	// Resolve always has all of them, but a hand-built one need not, and this
+	// returning an error rather than panicking is what a caller handing over
+	// a partly filled Suite is entitled to.
+	if s.KEX == nil || s.NewHash == nil || s.NewAEAD == nil || s.NewCookieAEAD == nil {
+		return Layout{}, fmt.Errorf("suite is missing a primitive: %w", ErrLayout)
+	}
 
 	aead, err := s.NewAEAD(make([]byte, s.AEADKeySize))
 	if err != nil {
 		return Layout{}, fmt.Errorf("constructing the suite's aead to read its overhead: %w", err)
 	}
+	// Constructed separately because it is a separate primitive in at least
+	// one suite, and because the reply's nonce field is sized from it.
+	cookieAEAD, err := s.NewCookieAEAD(make([]byte, s.AEADKeySize))
+	if err != nil {
+		return Layout{}, fmt.Errorf("constructing the suite's cookie aead to read its nonce: %w", err)
+	}
 
 	l := Layout{
 		PublicKeySize: s.KEX.PublicKeySize(),
 		AEADOverhead:  aead.Overhead(),
-		MACSize:       s.NewHash().Size(),
-		AEADNonceSize: aead.NonceSize(),
+		// From the suite, not from the hash. The two differ in stock
+		// WireGuard, and taking it from the hash is what frames a 180 byte
+		// initiation where stock frames 148.
+		MACSize:         s.MACSize,
+		CookieNonceSize: cookieAEAD.NonceSize(),
 	}
-	if l.PublicKeySize <= 0 || l.AEADOverhead <= 0 || l.MACSize <= 0 || l.AEADNonceSize <= 0 {
+	if l.PublicKeySize <= 0 || l.AEADOverhead <= 0 || l.MACSize <= 0 || l.CookieNonceSize <= 0 {
 		return Layout{}, fmt.Errorf("public key %d, overhead %d, mac %d, nonce %d: %w",
-			l.PublicKeySize, l.AEADOverhead, l.MACSize, l.AEADNonceSize, ErrLayout)
+			l.PublicKeySize, l.AEADOverhead, l.MACSize, l.CookieNonceSize, ErrLayout)
+	}
+	// CookieReplySize uses AEADOverhead for the sealed cookie's tag, so the
+	// two AEADs having one tag length is an assumption rather than a fact
+	// about either. It holds for every suite here and for stock WireGuard,
+	// all of which have 16 byte tags. Checked rather than relied on, because
+	// a suite that broke it would frame a reply the far end mis-slices.
+	if o := cookieAEAD.Overhead(); o != l.AEADOverhead {
+		return Layout{}, fmt.Errorf("the cookie aead's tag is %d bytes and the handshake aead's is %d: %w",
+			o, l.AEADOverhead, ErrLayout)
 	}
 	return l, nil
 }
@@ -101,14 +132,28 @@ func (l Layout) emptySize() int     { return l.AEADOverhead }
 // suite, so it stays a constant here rather than becoming a layout field.
 const timestampPlaintextSize = 12
 
-// CookieSize is the length of a cookie.
+// CookieSize is the length of a cookie, which is the suite's MAC length.
 //
-// The cookie is an opaque token: the responder computes it, the initiator
-// echoes it back, and neither side interprets it, so its length is a parameter
-// of the protocol and not a property of the suite's hash. A suite whose MAC is
-// longer has its cookie truncated to this length, which is why a cookie reply's
-// size follows its AEAD's nonce and tag and not its hash.
-const CookieSize = 32
+// There is no separate quantity here, and the comment this replaces had it
+// backwards. It called the cookie "a parameter of the protocol and not a
+// property of the suite's hash", on the grounds that the token is opaque: the
+// responder computes it, the initiator echoes it back, and neither
+// interprets it.
+//
+// The cookie IS a MAC output. The responder computes it as a keyed hash of the
+// source address under its own rotating secret, using the suite's MAC
+// primitive at the suite's MAC width, which is what stock WireGuard's
+// blake2s_init_key(.., 16, secret, 32) and our own truncated HMAC both do. Its
+// second role, as the key mac2 is computed under, constrains nothing: HMAC and
+// keyed BLAKE2s both take arbitrary key lengths. So one quantity does all the
+// work and a second could only disagree with it.
+//
+// The rule predicts rather than fits. Stock WireGuard is 16 and 16, the
+// deployed wolfGuard suite is 32 and 32, neither chosen by us, and applying it
+// to stock yields a 64 byte cookie reply, which is upstream's number arrived
+// at without being told. A fixed 32 would make a stock reply 80 and could not
+// interoperate at all.
+func (l Layout) CookieSize() int { return l.MACSize }
 
 // InitiationSize is the encoded length of a handshake initiation.
 func (l Layout) InitiationSize() int {
@@ -129,7 +174,7 @@ func (l Layout) ResponseSize() int {
 // and through the peer the suite, without reading anything suite-dependent
 // first. See CookieReplyReceiver.
 func (l Layout) CookieReplySize() int {
-	return 4 + 4 + l.AEADNonceSize + CookieSize + l.AEADOverhead
+	return 4 + 4 + l.CookieNonceSize + l.CookieSize() + l.AEADOverhead
 }
 
 // InitiationMAC1Offset is where mac1 begins in an initiation, which is also the
@@ -363,8 +408,8 @@ func (l Layout) AppendCookieReply(dst []byte, m *CookieReply) ([]byte, error) {
 	dst = binary.LittleEndian.AppendUint32(dst, m.Type)
 	dst = binary.LittleEndian.AppendUint32(dst, m.Receiver)
 	return appendFields(dst, []field{
-		{"nonce", m.Nonce, l.AEADNonceSize},
-		{"cookie", m.Cookie, CookieSize + l.AEADOverhead},
+		{"nonce", m.Nonce, l.CookieNonceSize},
+		{"cookie", m.Cookie, l.CookieSize() + l.AEADOverhead},
 	})
 }
 
@@ -390,8 +435,8 @@ func (l Layout) ParseCookieReply(b []byte) (*CookieReply, error) {
 		p *[]byte
 		n int
 	}{
-		{&m.Nonce, l.AEADNonceSize},
-		{&m.Cookie, CookieSize + l.AEADOverhead},
+		{&m.Nonce, l.CookieNonceSize},
+		{&m.Cookie, l.CookieSize() + l.AEADOverhead},
 	} {
 		*dst.p = owned[off : off+dst.n : off+dst.n]
 		off += dst.n

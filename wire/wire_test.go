@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"os"
 	"testing"
 
@@ -18,7 +19,7 @@ import (
 // GCM tag, and full SHA-256 MACs.
 func init() { suitestd.Register() }
 
-var deployedLayout = Layout{PublicKeySize: 65, AEADOverhead: 16, MACSize: 32, AEADNonceSize: 16}
+var deployedLayout = Layout{PublicKeySize: 65, AEADOverhead: 16, MACSize: 32, CookieNonceSize: 16}
 
 // goldenFile holds the deployed handshake layout, marshalled with
 // encoding/binary from fixed-size structs frozen inside
@@ -270,7 +271,7 @@ func TestLayoutsDifferBySuite(t *testing.T) {
 // built under one layout must not parse under another, which is what stops a
 // mis-sliced field being treated as valid.
 func TestCrossLayoutParseIsRejected(t *testing.T) {
-	stockLayout := Layout{PublicKeySize: 32, AEADOverhead: 16, MACSize: 32, AEADNonceSize: 12}
+	stockLayout := Layout{PublicKeySize: 32, AEADOverhead: 16, MACSize: 32, CookieNonceSize: 12}
 
 	raw := unhex(t, loadGolden(t).Initiation.Hex)
 	if _, err := stockLayout.ParseInitiation(raw); !errors.Is(err, ErrSize) {
@@ -376,10 +377,13 @@ func TestLayoutForRejectsBrokenSuite(t *testing.T) {
 
 	t.Run("aead will not construct", func(t *testing.T) {
 		s := &suite.Suite{
-			NewHash:     sha256.New,
-			NewAEAD:     func([]byte) (cipher.AEAD, error) { return nil, sentinel },
-			AEADKeySize: 32,
-			KEX:         zeroKEX{},
+			NewHash:       sha256.New,
+			NewMAC:        func([]byte) (hash.Hash, error) { return sha256.New(), nil },
+			MACSize:       sha256.Size,
+			NewAEAD:       func([]byte) (cipher.AEAD, error) { return nil, sentinel },
+			NewCookieAEAD: func([]byte) (cipher.AEAD, error) { return nil, sentinel },
+			AEADKeySize:   32,
+			KEX:           zeroKEX{},
 		}
 		if _, err := LayoutFor(s); !errors.Is(err, sentinel) {
 			t.Errorf("LayoutFor error = %v, want %v", err, sentinel)
@@ -432,23 +436,40 @@ func TestCookieReplyFramingFollowsTheAEAD(t *testing.T) {
 
 	gcm256 := layoutOf(":P-256:HKDF-SHA-256:AEAD_AES_256_GCM")
 	gcm384 := layoutOf(":P-256:HKDF-SHA-384:AEAD_AES_256_GCM")
-	chacha := layoutOf(":P-256:HKDF-SHA-384:AEAD_CHACHA20_POLY1305")
+	stock := layoutOf(":X25519:HKDF-BLAKE2S-256:AEAD_CHACHA20_POLY1305")
 
 	if gcm256.InitiationSize() == gcm384.InitiationSize() {
 		t.Fatal("the two AES suites frame identical initiations, so this proves nothing about the hash")
 	}
-	if a, b := gcm256.CookieReplySize(), gcm384.CookieReplySize(); a != b {
-		t.Errorf("changing the hash moved the reply from %d to %d bytes; the cookie is truncated to a fixed length, so it should not", a, b)
+
+	// The expected lengths are the OTHER implementations' numbers, not this
+	// package's formula restated. 72 is what the kernel static_asserts and
+	// what Rust's COOKIE_REPLY_SZ is. 88 is what the kernel frames for
+	// SHA-384. 64 is stock WireGuard's, measured on the wire between the
+	// in-tree kernel module and upstream wireguard-go.
+	for _, tt := range []struct {
+		what string
+		got  int
+		want int
+	}{
+		{"legacy primitives, deployed and agreed by all three", gcm256.CookieReplySize(), 72},
+		{"SHA-384, as the kernel frames it", gcm384.CookieReplySize(), 88},
+		{"stock WireGuard", stock.CookieReplySize(), 64},
+	} {
+		if tt.got != tt.want {
+			t.Errorf("%s: cookie reply = %d bytes, want %d", tt.what, tt.got, tt.want)
+		}
 	}
 
-	if chacha.CookieReplySize() == gcm384.CookieReplySize() {
-		t.Error("ChaCha20-Poly1305 frames the same reply as AES-GCM, but its nonce is 12 bytes against 16")
+	// Changing only the hash now moves the reply, because the cookie is a MAC
+	// output rather than a fixed 32 bytes. The previous version of this test
+	// asserted the opposite, which is what let a SHA-384 reply be framed 16
+	// bytes shorter than the kernel frames it.
+	if a, b := gcm256.CookieReplySize(), gcm384.CookieReplySize(); a == b {
+		t.Errorf("both AES suites frame a %d byte reply; the cookie follows the mac, so a longer hash must lengthen it", a)
 	}
-	if got, want := chacha.CookieReplySize(), 4+4+12+CookieSize+16; got != want {
-		t.Errorf("chacha reply = %d bytes, want %d", got, want)
-	}
-	t.Logf("aes-gcm reply %d bytes, chacha reply %d bytes",
-		gcm256.CookieReplySize(), chacha.CookieReplySize())
+	t.Logf("replies: legacy %d, sha384 %d, stock %d",
+		gcm256.CookieReplySize(), gcm384.CookieReplySize(), stock.CookieReplySize())
 }
 
 // TestCookieReplyRoundTrip covers the codec, and the index read that has to
@@ -458,8 +479,8 @@ func TestCookieReplyRoundTrip(t *testing.T) {
 	m := &CookieReply{
 		Type:     3,
 		Receiver: 0xDEADBEEF,
-		Nonce:    bytes.Repeat([]byte{0xA1}, l.AEADNonceSize),
-		Cookie:   bytes.Repeat([]byte{0xB2}, CookieSize+l.AEADOverhead),
+		Nonce:    bytes.Repeat([]byte{0xA1}, l.CookieNonceSize),
+		Cookie:   bytes.Repeat([]byte{0xB2}, l.CookieSize()+l.AEADOverhead),
 	}
 
 	packet, err := l.AppendCookieReply(nil, m)
@@ -490,7 +511,7 @@ func TestCookieReplyRoundTrip(t *testing.T) {
 
 	/* A reply framed under a shorter nonce must be rejected rather than
 	 * mis-sliced, which is the same guarantee the handshake messages have. */
-	shortNonce := Layout{PublicKeySize: 65, AEADOverhead: 16, MACSize: 32, AEADNonceSize: 12}
+	shortNonce := Layout{PublicKeySize: 65, AEADOverhead: 16, MACSize: 32, CookieNonceSize: 12}
 	if _, err := shortNonce.ParseCookieReply(packet); !errors.Is(err, ErrSize) {
 		t.Errorf("a 72 byte reply parsed under a 12 byte nonce layout: %v", err)
 	}
