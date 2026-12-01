@@ -137,7 +137,21 @@ type Suite struct {
 	State initialstate.State
 
 	name []byte
+	// frozenIdentifier records that this suite's identifier is part of its
+	// construction rather than the device's configuration, so re-deriving its
+	// State under a device identifier would be wrong.
+	frozenIdentifier bool
 }
+
+// IdentifierIsFrozen reports whether this suite's identifier belongs to the
+// construction rather than to the deployment.
+//
+// Only stock WireGuard's does. An identifier is normally per-device
+// configuration, re-derived across the whole accept set when it changes, which
+// is right for every suite whose identifier distinguishes one wolfGuard
+// deployment from another. Stock's is fixed by the protocol, and a device that
+// re-derived it would stop being able to talk to stock WireGuard.
+func (s *Suite) IdentifierIsFrozen() bool { return s.frozenIdentifier }
 
 // Name returns the handshake name this suite was resolved from, as the bytes
 // that are hashed and placed on the wire.
@@ -341,6 +355,28 @@ func (r *Registry) AcceptLegacy(name []byte, kex, kdf, aead string, identifier [
 	if err != nil {
 		return nil, fmt.Errorf("accepting legacy %q: %w", name, err)
 	}
+	owned := make([]byte, len(name))
+	copy(owned, name)
+	return r.store(s, owned, identifier)
+}
+
+// AcceptFrozenIdentifier stores a suite whose handshake name AND identifier are
+// both fixed by its construction.
+//
+// Separate from AcceptLegacy because of what it refuses to do later rather than
+// what it does now: the stored suite is marked so that a device changing its
+// own identifier does not re-derive this one's opening state. Stock WireGuard
+// is the only such suite, and its identifier is as much a part of the protocol
+// as its handshake name.
+func (r *Registry) AcceptFrozenIdentifier(name []byte, kex, kdf, aead string, identifier []byte) (*Suite, error) {
+	if len(identifier) == 0 {
+		return nil, fmt.Errorf("accepting %q: a frozen identifier cannot be empty", name)
+	}
+	s, err := Resolve(kex, kdf, aead)
+	if err != nil {
+		return nil, fmt.Errorf("accepting %q: %w", name, err)
+	}
+	s.frozenIdentifier = true
 	owned := make([]byte, len(name))
 	copy(owned, name)
 	return r.store(s, owned, identifier)

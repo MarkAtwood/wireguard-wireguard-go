@@ -16,7 +16,6 @@ import (
 
 	"golang.zx2c4.com/wireguard/initialstate"
 	"golang.zx2c4.com/wireguard/suite"
-	"golang.zx2c4.com/wireguard/suitewolf"
 	"golang.zx2c4.com/wireguard/wire"
 )
 
@@ -40,6 +39,26 @@ var legacySuitePrimitives = struct{ kex, kdf, aead string }{
 	kex:  "P-256",
 	kdf:  "HKDF-SHA-256",
 	aead: "AEAD_AES_256_GCM",
+}
+
+// StockIdentifier is stock WireGuard's identifier string.
+//
+// Unlike LegacyIdentifier this is not a deployment choice and cannot be
+// configured. It is part of stock WireGuard's construction, hashed into the
+// opening state as H(H(name) || identifier), so a device that substituted its
+// own would compute a different transcript and no stock peer would complete a
+// handshake with it. Upstream declares it as a 34 byte array with no
+// terminator, which is what strlen semantics here reproduce.
+const StockIdentifier = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+
+// stockSuitePrimitives names, in registry terms, what the stock handshake name
+// means. Its vocabulary is no more the registry's than the legacy name's is:
+// "25519" against X25519, "ChaChaPoly" against AEAD_CHACHA20_POLY1305 and
+// "BLAKE2s" against HKDF-BLAKE2S-256.
+var stockSuitePrimitives = struct{ kex, kdf, aead string }{
+	kex:  "X25519",
+	kdf:  "HKDF-BLAKE2S-256",
+	aead: "AEAD_CHACHA20_POLY1305",
 }
 
 // deviceSuites holds the suites a device accepts and the one it initiates with.
@@ -283,6 +302,19 @@ func (device *Device) resolveSuite(name, identifier []byte) (*suite.Suite, error
 			legacySuitePrimitives.aead,
 			identifier)
 	}
+	// The stock name is the other construction string whose vocabulary is not
+	// the registry's, so it takes the same route. It differs from legacy in
+	// one way that matters: the identifier handed in is ignored, because
+	// stock's is part of its construction rather than a deployment choice.
+	// AcceptFrozenIdentifier records that, so a later SetIdentifier does not
+	// re-derive this suite's opening state out from under it.
+	if string(name) == StockHandshakeName {
+		return device.suites.registry.AcceptFrozenIdentifier(name,
+			stockSuitePrimitives.kex,
+			stockSuitePrimitives.kdf,
+			stockSuitePrimitives.aead,
+			[]byte(StockIdentifier))
+	}
 	return device.suites.registry.Accept(name, identifier)
 }
 
@@ -471,6 +503,14 @@ func (device *Device) SetIdentifier(identifier []byte) error {
 
 	derived := make(map[string]initialstate.State, len(device.suites.accepted))
 	for name, c := range device.suites.accepted {
+		// A suite whose identifier is part of its construction is skipped,
+		// not re-derived. Stock WireGuard is the only one: its identifier is
+		// as fixed as its handshake name, and re-deriving its opening state
+		// under this device's identifier would quietly end its ability to
+		// talk to stock WireGuard while every other suite kept working.
+		if c.suite.IdentifierIsFrozen() {
+			continue
+		}
 		st, err := initialstate.Derive(c.suite.NewHash, c.suite.Name(), owned)
 		if err != nil {
 			return fmt.Errorf("re-deriving the initial state for %q: %w", name, err)
@@ -500,7 +540,7 @@ var registerBackend sync.Once
 // suite becomes reachable by registering it here or through configuration,
 // without anything else changing.
 func (device *Device) initSuites() error {
-	registerBackend.Do(suitewolf.Register)
+	registerBackend.Do(registerSuiteBackends)
 
 	device.suites.Lock()
 	defer device.suites.Unlock()

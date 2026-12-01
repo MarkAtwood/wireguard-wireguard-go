@@ -132,11 +132,20 @@ func (key *NoisePublicKey) SetBytes(b []byte) error {
 	return nil
 }
 
+// FromHex decodes a configured public key of whatever length the hex gives.
+//
+// It used to insist on NoisePublicKeySize, this build's P-256 length, which
+// made a 32 byte X25519 peer impossible to configure at all. The length now
+// comes from the string, which is not the same thing as guessing a suite from
+// it: nothing here selects an algorithm. Hex is two characters per byte, so a
+// key's encoded length is unambiguous, and what the key must AGREE with is
+// checked where the suite is known, by staticIdentityUsableWith for this
+// device and by the key exchange itself for a peer.
+//
+// SetBytes bounds it at NoiseMaxPublicKeySize and rejects empty.
 func (key *NoisePublicKey) FromHex(src string) error {
-	// Until a peer carries its suite, a configured public key is this build's
-	// size. The length check moves to the suite when that lands.
-	buf := make([]byte, NoisePublicKeySize)
-	if err := loadExactHex(buf, src); err != nil {
+	buf, err := hex.DecodeString(src)
+	if err != nil {
 		return err
 	}
 	return key.SetBytes(buf)

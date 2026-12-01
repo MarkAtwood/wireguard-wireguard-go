@@ -65,17 +65,7 @@ func Register() {
 		NewMAC:  hmacOver(sha512.New384),
 		MACSize: sha512.Size384,
 	})
-	// BLAKE2s is the family where the two roles diverge, and the only one.
-	// Stock WireGuard derives keys with HMAC-BLAKE2s and fills mac1 and mac2
-	// with keyed BLAKE2s truncated to 128 bits, which is a different
-	// construction and not an HMAC. x/crypto exposes it directly as New128
-	// with a key, so nothing here has to build it.
-	suite.RegisterKDF(NameHKDFBLAKE2s256, suite.KDF{
-		NewHash: newBLAKE2s,
-		NewHMAC: hmacOver(newBLAKE2s),
-		NewMAC:  newBLAKE2s128Keyed,
-		MACSize: blake2s.Size128,
-	})
+	suite.RegisterKDF(NameHKDFBLAKE2s256, KDFBLAKE2s256())
 
 	suite.RegisterAEAD(NameAEADAES128GCM, suite.AEAD{
 		KeySize: 16, New: newAESGCM, NewCookie: newAESGCM,
@@ -83,12 +73,37 @@ func Register() {
 	suite.RegisterAEAD(NameAEADAES256GCM, suite.AEAD{
 		KeySize: 32, New: newAESGCM, NewCookie: newAESGCM,
 	})
-	// The cookie reply is XChaCha20, not ChaCha20. Stock WireGuard seals it
-	// with a 24 byte nonce while its handshake AEAD takes 12, which is what
-	// makes a stock cookie reply 64 bytes.
-	suite.RegisterAEAD(NameAEADChaCha20Poly1305, suite.AEAD{
-		KeySize: 32, New: chacha20poly1305.New, NewCookie: chacha20poly1305.NewX,
-	})
+	suite.RegisterAEAD(NameAEADChaCha20Poly1305, AEADChaCha20Poly1305())
+}
+
+// KDFBLAKE2s256 is stock WireGuard's keyed-hash family.
+//
+// Exported so a caller can install this one family without calling Register,
+// which would replace every other name too. It is the family where the two MAC
+// roles diverge, and the only one: stock derives keys with HMAC-BLAKE2s and
+// fills mac1 and mac2 with keyed BLAKE2s truncated to 128 bits, which is a
+// different construction and not an HMAC. x/crypto exposes it directly as
+// New128 with a key, so nothing here has to build it.
+func KDFBLAKE2s256() suite.KDF {
+	return suite.KDF{
+		NewHash: newBLAKE2s,
+		NewHMAC: hmacOver(newBLAKE2s),
+		NewMAC:  newBLAKE2s128Keyed,
+		MACSize: blake2s.Size128,
+	}
+}
+
+// AEADChaCha20Poly1305 is stock WireGuard's cipher family.
+//
+// The cookie reply is XChaCha20, not ChaCha20: stock seals it with a 24 byte
+// nonce while its handshake AEAD takes 12, which is what makes a stock cookie
+// reply 64 bytes rather than 52.
+func AEADChaCha20Poly1305() suite.AEAD {
+	return suite.AEAD{
+		KeySize:   chacha20poly1305.KeySize,
+		New:       chacha20poly1305.New,
+		NewCookie: chacha20poly1305.NewX,
+	}
 }
 
 // hmacOver builds an HMAC constructor from a hash constructor.

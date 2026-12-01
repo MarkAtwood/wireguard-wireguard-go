@@ -1,0 +1,547 @@
+// Package suitewolfstock implements stock WireGuard's three primitives against
+// wolfCrypt: X25519, BLAKE2s and ChaCha20-Poly1305.
+//
+// It is a SEPARATE package from suitewolf, and that separation is the whole
+// point. None of these three is FIPS approved, and what wolfGuard's FIPS claim
+// rests on is that a validated artifact does not CONTAIN a non-approved
+// algorithm rather than declining to use one. A build that never imports this
+// package does not have them, which is a stronger property than any runtime
+// check. So suitewolf stays exactly what it was, and this sits beside it for
+// the builds that need to reach stock WireGuard.
+//
+// Mark chose on 2026-11-30 that these come from wolfCrypt rather than from Go's
+// standard library, even though this build is not a FIPS build and x/crypto
+// already has all three. One cryptographic library across every artifact we
+// ship is worth more than the convenience of not writing this file.
+//
+// The library it links must have them. go-wolfssl compiles stubs returning
+// NOT_COMPILED_IN, -174, when libwolfssl was built without BLAKE2s, so a
+// missing algorithm shows up as a runtime error rather than a link failure.
+// Build wolfSSL with --enable-all-nonfips-crypto, or with the five options it
+// implies: --enable-blake2s --enable-curve25519 --enable-chacha
+// --enable-poly1305 --enable-xchacha. A plain --enable-all is enough for a
+// non-FIPS build, since that turns all-nonfips-crypto on.
+//
+// See DESIGN-2026-runtime-multisuite.md in the WOLFGUARD-AGILITY project.
+package suitewolfstock
+
+import (
+	"crypto/cipher"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"hash"
+
+	wolfSSL "github.com/wolfssl/go-wolfssl"
+
+	"golang.zx2c4.com/wireguard/suite"
+)
+
+// Canonical names this package implements. They are the registry's names, not
+// the construction string's: the stock handshake name says "25519",
+// "ChaChaPoly" and "BLAKE2s" and is not parsed.
+const (
+	NameX25519               = "X25519"
+	NameHKDFBLAKE2s256       = "HKDF-BLAKE2S-256"
+	NameAEADChaCha20Poly1305 = "AEAD_CHACHA20_POLY1305"
+)
+
+const (
+	x25519KeySize = 32
+	// blake2sHashSize is the transcript hash width, and blake2sMACSize is the
+	// mac1 and mac2 field width. That these differ is the whole reason MACSize
+	// is a suite field: stock hashes to 32 and MACs to 16.
+	blake2sHashSize  = 32
+	blake2sMACSize   = 16
+	blake2sBlockSize = 64
+
+	chachaKeySize   = 32
+	chachaNonceSize = 12
+	chachaTagSize   = 16
+	// xchachaNonceSize is 24, and the cookie reply is the only message that
+	// carries a nonce on the wire, which is why a stock cookie reply is 64
+	// bytes rather than 52.
+	xchachaNonceSize = 24
+
+	// ec25519LittleEndian is EC25519_LITTLE_ENDIAN, which wolfSSL's
+	// curve25519.h declares as 0.
+	//
+	// Spelled out here because go-wolfssl exports no Go constant for it, and
+	// because the two values in reach disagree: go-wolfssl's cgo preamble has
+	// "#define EC25519_LITTLE_ENDIAN 1", but that sits inside its
+	// "#ifndef HAVE_CURVE25519" block of no-op stubs, where the value is
+	// dead, and its own doc comment says 0. Getting this wrong would not fail
+	// loudly, it would byte-reverse every shared secret and show up as an
+	// authentication failure.
+	ec25519LittleEndian = 0
+)
+
+var (
+	// ErrWolfCrypt reports a wolfCrypt call that failed. A -174 means the
+	// library was built without the algorithm.
+	ErrWolfCrypt = errors.New("suitewolfstock: wolfcrypt call failed")
+	ErrKeySize   = errors.New("suitewolfstock: wrong key or nonce length")
+)
+
+func wcErr(op string, ret int) error {
+	if ret == -174 {
+		return fmt.Errorf("%s returned %d, NOT_COMPILED_IN: libwolfssl was built without this algorithm, see the package comment: %w",
+			op, ret, ErrWolfCrypt)
+	}
+	return fmt.Errorf("%s returned %d: %w", op, ret, ErrWolfCrypt)
+}
+
+// Register installs these three into the suite package's dispatch tables.
+//
+// Explicit, like suitewolf.Register, rather than an import side effect. Which
+// cryptography a build carries should be a visible decision in the build, not
+// a consequence of an import graph.
+func Register() {
+	suite.RegisterKEX(NameX25519, X25519{})
+	suite.RegisterKDF(NameHKDFBLAKE2s256, suite.KDF{
+		NewHash: NewBLAKE2s256,
+		NewHMAC: NewBLAKE2sHMAC,
+		NewMAC:  NewBLAKE2s128MAC,
+		MACSize: blake2sMACSize,
+	})
+	suite.RegisterAEAD(NameAEADChaCha20Poly1305, suite.AEAD{
+		KeySize:   chachaKeySize,
+		New:       NewChaCha20Poly1305,
+		NewCookie: NewXChaCha20Poly1305,
+	})
+}
+
+/* ---------- X25519 ---------- */
+
+// X25519 implements suite.KEX over wolfCrypt's Curve25519.
+//
+// Everything is the raw 32 byte little-endian encoding WireGuard uses, which is
+// what go-wolfssl's import and export helpers already speak: they pass
+// EC25519_LITTLE_ENDIAN unconditionally.
+type X25519 struct{}
+
+var _ suite.KEX = X25519{}
+
+func (X25519) PublicKeySize() int  { return x25519KeySize }
+func (X25519) PrivateKeySize() int { return x25519KeySize }
+
+// GenerateKey draws from wolfCrypt's own DRBG.
+//
+// Deliberately not from an io.Reader handed in: a validated module must seed
+// itself, and this package keeps that property even though it is not itself a
+// validated path.
+func (k X25519) GenerateKey() (priv, pub []byte, err error) {
+	var rng wolfSSL.WC_RNG
+	if ret := wolfSSL.Wc_InitRng(&rng); ret != 0 {
+		return nil, nil, wcErr("Wc_InitRng", ret)
+	}
+	defer wolfSSL.Wc_FreeRng(&rng)
+
+	priv = make([]byte, x25519KeySize)
+	if ret := wolfSSL.Wc_curve25519_make_priv(&rng, priv); ret != 0 {
+		return nil, nil, wcErr("Wc_curve25519_make_priv", ret)
+	}
+	pub, err = k.PublicKey(priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	return priv, pub, nil
+}
+
+// clampedPrivate returns the RFC 7748 clamping of a 32 byte scalar: the low
+// three bits cleared, bit 255 cleared and bit 254 set.
+//
+// This is not optional and it is not a nicety. wolfCrypt REFUSES an unclamped
+// scalar: curve25519_make_pub_ex calls curve25519_priv_clamp_check and returns
+// ECC_BAD_ARG_E, -170, before doing any arithmetic. Stock WireGuard clamps too,
+// in curve25519_clamp_secret, but it clamps the key it stores at configuration
+// time, so an unclamped key never reaches its scalar multiplication.
+//
+// Other implementations clamp silently inside the multiplication instead, pyca
+// and x/crypto among them, and therefore accept any 32 bytes as a private key.
+// So clamping here is what makes wolfGuard accept the same keys as everything
+// else rather than rejecting a key a stock peer considers valid. Clamping is
+// idempotent, so doing it per use rather than once at configuration gives the
+// same scalar.
+//
+// The copy matters: the caller's key is not modified.
+func clampedPrivate(priv []byte) []byte {
+	out := make([]byte, x25519KeySize)
+	copy(out, priv)
+	out[0] &= 248
+	out[31] = (out[31] & 127) | 64
+	return out
+}
+
+func (X25519) PublicKey(priv []byte) ([]byte, error) {
+	if len(priv) != x25519KeySize {
+		return nil, fmt.Errorf("private key is %d bytes, need %d: %w",
+			len(priv), x25519KeySize, ErrKeySize)
+	}
+	pub := make([]byte, x25519KeySize)
+	if ret := wolfSSL.Wc_curve25519_make_pub(pub, clampedPrivate(priv)); ret != 0 {
+		return nil, wcErr("Wc_curve25519_make_pub", ret)
+	}
+	return pub, nil
+}
+
+// SharedSecret computes the raw scalar multiplication.
+//
+// An all-zero result, which is what a low-order peer point produces, comes back
+// from wolfCrypt as an error rather than as a buffer of zeros. Stock WireGuard
+// rejects the same case, so this is a compatible refusal and not a divergence,
+// but the error code is the thing to expect rather than a zero check.
+func (X25519) SharedSecret(priv, peerPub []byte) ([]byte, error) {
+	if len(priv) != x25519KeySize {
+		return nil, fmt.Errorf("private key is %d bytes, need %d: %w",
+			len(priv), x25519KeySize, ErrKeySize)
+	}
+	if len(peerPub) != x25519KeySize {
+		return nil, fmt.Errorf("peer public key is %d bytes, need %d: %w",
+			len(peerPub), x25519KeySize, ErrKeySize)
+	}
+
+	var privKey, pubKey wolfSSL.Curve25519_key
+	if ret := wolfSSL.Wc_curve25519_init(&privKey); ret != 0 {
+		return nil, wcErr("Wc_curve25519_init", ret)
+	}
+	defer wolfSSL.Wc_curve25519_free(&privKey)
+	if ret := wolfSSL.Wc_curve25519_init(&pubKey); ret != 0 {
+		return nil, wcErr("Wc_curve25519_init", ret)
+	}
+	defer wolfSSL.Wc_curve25519_free(&pubKey)
+
+	if ret := wolfSSL.Wc_curve25519_import_private(clampedPrivate(priv), &privKey); ret != 0 {
+		return nil, wcErr("Wc_curve25519_import_private", ret)
+	}
+	if ret := wolfSSL.Wc_curve25519_import_public(peerPub, &pubKey); ret != 0 {
+		return nil, wcErr("Wc_curve25519_import_public", ret)
+	}
+
+	out := make([]byte, x25519KeySize)
+	outLen := x25519KeySize
+	if ret := wolfSSL.Wc_curve25519_shared_secret_ex(&privKey, &pubKey, out, &outLen,
+		ec25519LittleEndian); ret != 0 {
+		return nil, wcErr("Wc_curve25519_shared_secret_ex", ret)
+	}
+	if outLen != x25519KeySize {
+		return nil, fmt.Errorf("shared secret is %d bytes, need %d: %w",
+			outLen, x25519KeySize, ErrWolfCrypt)
+	}
+	return out, nil
+}
+
+/* ---------- BLAKE2s ---------- */
+
+// blake2sHash adapts wolfCrypt's BLAKE2s to hash.Hash, streaming.
+//
+// Unlike suitewolf's SHA-384, which has to buffer because go-wolfssl does not
+// expose its context, go-wolfssl exports Blake2s as a type alias, so the
+// context lives here and Write streams into it. The struct holds no Go
+// pointers, so handing its address to C is within cgo's rules.
+type blake2sHash struct {
+	state  wolfSSL.Blake2s
+	size   int
+	keyed  []byte
+	err    error
+	inited bool
+}
+
+var _ hash.Hash = (*blake2sHash)(nil)
+
+// NewBLAKE2s256 is the suite's transcript hash: unkeyed BLAKE2s at 32 bytes.
+func NewBLAKE2s256() hash.Hash {
+	h := &blake2sHash{size: blake2sHashSize}
+	h.Reset()
+	return h
+}
+
+// NewBLAKE2s128MAC is stock WireGuard's mac1 and mac2 primitive: BLAKE2s keyed
+// with the MAC key, producing 128 bits.
+//
+// Not an HMAC. BLAKE2 takes a key natively, which is why stock uses it for the
+// MAC fields and HMAC-BLAKE2s only inside its key derivation. Getting these
+// two the wrong way round produces a correct MAC of the wrong construction, and
+// the only symptom is a peer rejecting mac1.
+func NewBLAKE2s128MAC(key []byte) (hash.Hash, error) {
+	if len(key) == 0 || len(key) > blake2sHashSize {
+		return nil, fmt.Errorf("blake2s mac key is %d bytes, need 1 to %d: %w",
+			len(key), blake2sHashSize, ErrKeySize)
+	}
+	owned := make([]byte, len(key))
+	copy(owned, key)
+	h := &blake2sHash{size: blake2sMACSize, keyed: owned}
+	h.Reset()
+	if h.err != nil {
+		return nil, h.err
+	}
+	return h, nil
+}
+
+func (h *blake2sHash) Reset() {
+	h.err = nil
+	h.inited = false
+	h.state = wolfSSL.Blake2s{}
+	var ret int
+	if h.keyed == nil {
+		ret = wolfSSL.Wc_InitBlake2s(&h.state, h.size)
+	} else {
+		ret = wolfSSL.Wc_InitBlake2s_WithKey(&h.state, h.size, h.keyed)
+	}
+	if ret != 0 {
+		h.err = wcErr("Wc_InitBlake2s", ret)
+		return
+	}
+	h.inited = true
+}
+
+func (h *blake2sHash) Write(p []byte) (int, error) {
+	if h.err != nil {
+		return 0, h.err
+	}
+	if !h.inited {
+		h.err = fmt.Errorf("blake2s was never initialised: %w", ErrWolfCrypt)
+		return 0, h.err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if ret := wolfSSL.Wc_Blake2sUpdate(&h.state, p, len(p)); ret != 0 {
+		h.err = wcErr("Wc_Blake2sUpdate", ret)
+		return 0, h.err
+	}
+	return len(p), nil
+}
+
+// Sum finalises the digest.
+//
+// wolfCrypt's Final consumes the context, so this cannot be called twice or
+// written to afterwards, the same contract suitewolf's HMAC has. Every caller
+// here uses a hash once and then drops it or Resets it.
+func (h *blake2sHash) Sum(b []byte) []byte {
+	out := make([]byte, h.size)
+	if h.err != nil {
+		/* A zero digest is a loud wrong answer rather than a quiet one. */
+		return append(b, out...)
+	}
+	if ret := wolfSSL.Wc_Blake2sFinal(&h.state, out, h.size); ret != 0 {
+		h.err = wcErr("Wc_Blake2sFinal", ret)
+		return append(b, make([]byte, h.size)...)
+	}
+	h.inited = false
+	return append(b, out...)
+}
+
+func (h *blake2sHash) Size() int      { return h.size }
+func (h *blake2sHash) BlockSize() int { return blake2sBlockSize }
+
+// blake2sHMAC adapts HMAC-BLAKE2s to hash.Hash by buffering the message.
+//
+// ponytail: go-wolfssl offers only a one-shot Wc_Blake2s_HMAC, so the message
+// is accumulated and hashed at Sum. Ceiling: memory grows with the input.
+// That is acceptable here because this constructor serves the key derivation
+// only, where every input is a hash length plus at most one byte, and the MAC
+// fields go through NewBLAKE2s128MAC, which streams. Upgrade path: go-wolfssl
+// exposing wc_Blake2sHmacInit/Update/Final, which wolfCrypt already has.
+type blake2sHMAC struct {
+	key []byte
+	buf []byte
+}
+
+var _ hash.Hash = (*blake2sHMAC)(nil)
+
+// NewBLAKE2sHMAC is the HMAC the key derivation is built from.
+func NewBLAKE2sHMAC(key []byte) (hash.Hash, error) {
+	if len(key) == 0 {
+		return nil, fmt.Errorf("hmac key is empty: %w", ErrKeySize)
+	}
+	owned := make([]byte, len(key))
+	copy(owned, key)
+	return &blake2sHMAC{key: owned}, nil
+}
+
+func (h *blake2sHMAC) Write(p []byte) (int, error) {
+	h.buf = append(h.buf, p...)
+	return len(p), nil
+}
+
+func (h *blake2sHMAC) Sum(b []byte) []byte {
+	out := make([]byte, blake2sHashSize)
+	wolfSSL.Wc_Blake2s_HMAC(out, h.buf, h.key, blake2sHashSize)
+	return append(b, out...)
+}
+
+func (h *blake2sHMAC) Reset()         { h.buf = nil }
+func (h *blake2sHMAC) Size() int      { return blake2sHashSize }
+func (h *blake2sHMAC) BlockSize() int { return blake2sBlockSize }
+
+/* ---------- ChaCha20-Poly1305 ---------- */
+
+// chachaPoly is the handshake and transport AEAD, with a 12 byte nonce.
+type chachaPoly struct{ key []byte }
+
+var _ cipher.AEAD = (*chachaPoly)(nil)
+
+// NewChaCha20Poly1305 constructs the AEAD from a 32 byte key.
+func NewChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
+	if len(key) != chachaKeySize {
+		return nil, fmt.Errorf("key is %d bytes, need %d: %w", len(key), chachaKeySize, ErrKeySize)
+	}
+	owned := make([]byte, len(key))
+	copy(owned, key)
+	return &chachaPoly{key: owned}, nil
+}
+
+func (a *chachaPoly) NonceSize() int { return chachaNonceSize }
+func (a *chachaPoly) Overhead() int  { return chachaTagSize }
+
+// Seal panics on a wolfCrypt failure, which is what cipher.AEAD requires: it
+// has no error return, and handing back a buffer that was never encrypted
+// would be far worse than a crash.
+func (a *chachaPoly) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
+	if len(nonce) != chachaNonceSize {
+		panic("suitewolfstock: incorrect nonce length given to ChaCha20-Poly1305")
+	}
+	out := make([]byte, len(plaintext))
+	tag := make([]byte, chachaTagSize)
+	if err := a.oneShot(true, nonce, additionalData, plaintext, out, tag); err != nil {
+		panic("suitewolfstock: ChaCha20-Poly1305 seal failed: " + err.Error())
+	}
+	return append(append(dst, out...), tag...)
+}
+
+func (a *chachaPoly) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	if len(nonce) != chachaNonceSize {
+		return nil, fmt.Errorf("nonce is %d bytes, need %d: %w", len(nonce), chachaNonceSize, ErrKeySize)
+	}
+	if len(ciphertext) < chachaTagSize {
+		return nil, fmt.Errorf("ciphertext is %d bytes, shorter than the %d byte tag: %w",
+			len(ciphertext), chachaTagSize, ErrWolfCrypt)
+	}
+	split := len(ciphertext) - chachaTagSize
+	body, tag := ciphertext[:split], ciphertext[split:]
+	out := make([]byte, len(body))
+	if err := a.oneShot(false, nonce, additionalData, body, out, tag); err != nil {
+		/* Authentication failure and mechanical failure are both a refusal,
+		 * and neither reveals the plaintext. */
+		return nil, err
+	}
+	return append(dst, out...), nil
+}
+
+// oneShot runs the AEAD in whichever direction, routing an EMPTY payload
+// through the incremental API.
+//
+// wolfCrypt's one-shot wc_ChaCha20Poly1305_Encrypt and _Decrypt refuse a NULL
+// data pointer even at zero length, returning BAD_FUNC_ARG, and go-wolfssl
+// correctly passes NULL for an empty slice. Zero length is not a corner case
+// here: the handshake response carries an empty encrypted field, and every
+// keepalive is an empty transport packet, so the whole protocol stops at the
+// first response without this.
+//
+// The incremental form has no such restriction, and an empty payload simply
+// skips UpdateData. The one-shot is kept for the non-empty case because it is
+// one cgo call rather than three, and the non-empty case is every data packet.
+func (a *chachaPoly) oneShot(encrypt bool, nonce, aad, in, out, tag []byte) error {
+	if len(in) > 0 {
+		if encrypt {
+			if ret := wolfSSL.Wc_ChaCha20Poly1305_Encrypt(a.key, nonce, aad, in, out, tag); ret != 0 {
+				return wcErr("Wc_ChaCha20Poly1305_Encrypt", ret)
+			}
+			return nil
+		}
+		if ret := wolfSSL.Wc_ChaCha20Poly1305_Decrypt(a.key, nonce, aad, in, tag, out); ret != 0 {
+			return wcErr("Wc_ChaCha20Poly1305_Decrypt", ret)
+		}
+		return nil
+	}
+
+	isEncrypt := 0
+	if encrypt {
+		isEncrypt = 1
+	}
+	var aead wolfSSL.ChaChaPoly_Aead
+	if ret := wolfSSL.Wc_ChaCha20Poly1305_Init(&aead, a.key, nonce, isEncrypt); ret != 0 {
+		return wcErr("Wc_ChaCha20Poly1305_Init", ret)
+	}
+	if ret := wolfSSL.Wc_ChaCha20Poly1305_UpdateAad(&aead, aad, len(aad)); ret != 0 {
+		return wcErr("Wc_ChaCha20Poly1305_UpdateAad", ret)
+	}
+	// A zero-length data update, which is what advances the state to DATA so
+	// Final will run. Without it an empty payload with no AAD never leaves the
+	// READY state and Final answers BAD_STATE_E.
+	if ret := wolfSSL.Wc_ChaCha20Poly1305_UpdateData(&aead, nil, 0, nil); ret != 0 {
+		return wcErr("Wc_ChaCha20Poly1305_UpdateData", ret)
+	}
+	if encrypt {
+		if ret := wolfSSL.Wc_ChaCha20Poly1305_Final(&aead, tag); ret != 0 {
+			return wcErr("Wc_ChaCha20Poly1305_Final", ret)
+		}
+		return nil
+	}
+	computed := make([]byte, chachaTagSize)
+	if ret := wolfSSL.Wc_ChaCha20Poly1305_Final(&aead, computed); ret != 0 {
+		return wcErr("Wc_ChaCha20Poly1305_Final", ret)
+	}
+	/* Constant time, because this is an authentication decision on attacker
+	 * supplied bytes. */
+	if subtle.ConstantTimeCompare(computed, tag) != 1 {
+		return fmt.Errorf("tag does not authenticate an empty payload: %w", ErrWolfCrypt)
+	}
+	return nil
+}
+
+/* ---------- XChaCha20-Poly1305 ---------- */
+
+// xchachaPoly seals the cookie reply, with a 24 byte nonce.
+//
+// A separate construction from the handshake AEAD, not a longer nonce on the
+// same one: XChaCha derives a subkey from the first 16 nonce bytes and then
+// runs ChaCha20 with the remaining 8. Stock WireGuard uses it for exactly one
+// message, the cookie reply, which is why that reply is the only place a nonce
+// appears on the wire.
+type xchachaPoly struct{ key []byte }
+
+var _ cipher.AEAD = (*xchachaPoly)(nil)
+
+// NewXChaCha20Poly1305 constructs the cookie AEAD from a 32 byte key.
+func NewXChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
+	if len(key) != chachaKeySize {
+		return nil, fmt.Errorf("key is %d bytes, need %d: %w", len(key), chachaKeySize, ErrKeySize)
+	}
+	owned := make([]byte, len(key))
+	copy(owned, key)
+	return &xchachaPoly{key: owned}, nil
+}
+
+func (a *xchachaPoly) NonceSize() int { return xchachaNonceSize }
+func (a *xchachaPoly) Overhead() int  { return chachaTagSize }
+
+func (a *xchachaPoly) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
+	if len(nonce) != xchachaNonceSize {
+		panic("suitewolfstock: incorrect nonce length given to XChaCha20-Poly1305")
+	}
+	/* wolfCrypt appends the tag to the output, so the buffer carries both. */
+	out := make([]byte, len(plaintext)+chachaTagSize)
+	if ret := wolfSSL.Wc_XChaCha20Poly1305_Encrypt(out, plaintext, additionalData,
+		nonce, a.key); ret != 0 {
+		panic("suitewolfstock: XChaCha20-Poly1305 seal failed: " + wcErr("Wc_XChaCha20Poly1305_Encrypt", ret).Error())
+	}
+	return append(dst, out...)
+}
+
+func (a *xchachaPoly) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	if len(nonce) != xchachaNonceSize {
+		return nil, fmt.Errorf("nonce is %d bytes, need %d: %w", len(nonce), xchachaNonceSize, ErrKeySize)
+	}
+	if len(ciphertext) < chachaTagSize {
+		return nil, fmt.Errorf("ciphertext is %d bytes, shorter than the %d byte tag: %w",
+			len(ciphertext), chachaTagSize, ErrWolfCrypt)
+	}
+	out := make([]byte, len(ciphertext)-chachaTagSize)
+	if ret := wolfSSL.Wc_XChaCha20Poly1305_Decrypt(out, ciphertext, additionalData,
+		nonce, a.key); ret != 0 {
+		return nil, wcErr("Wc_XChaCha20Poly1305_Decrypt", ret)
+	}
+	return append(dst, out...), nil
+}
