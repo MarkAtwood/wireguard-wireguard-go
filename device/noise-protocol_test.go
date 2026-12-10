@@ -315,3 +315,76 @@ func TestAEADConstructionFailureIsADefectNotARejection(t *testing.T) {
 		}
 	})
 }
+
+// panickingAEAD reports valid geometry and panics on Seal, which is what a
+// wolfCrypt backend does when its algorithm is not compiled in: cipher.AEAD
+// gives Seal no error return, so panicking is the only thing it can do.
+type panickingAEAD struct{ cipher.AEAD }
+
+func (panickingAEAD) NonceSize() int { return MinTransportNonceSize }
+func (panickingAEAD) Overhead() int  { return MinTransportOverhead }
+func (panickingAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
+	panic("suitewolf: AES-GCM seal failed: NOT_COMPILED_IN")
+}
+
+// TestAnAEADThatCannotEncryptIsRefusedNotFatal covers the panic that used to
+// kill the daemon.
+//
+// Seal runs in RoutineEncryption and in the handshake workers, all goroutines,
+// and a panic in a goroutine takes the whole process down -- so the one
+// NOT_COMPILED_IN that every other path turns into a logged error killed the
+// daemon instead, driven by a remote peer completing a handshake.
+func TestAnAEADThatCannotEncryptIsRefusedNotFatal(t *testing.T) {
+	t.Run("the session is refused before the data path sees it", func(t *testing.T) {
+		err := checkTransportAEAD([]byte("suite-that-cannot-encrypt"), panickingAEAD{})
+		if err == nil {
+			t.Fatal("an AEAD that panics on Seal was accepted for a session")
+		}
+		if !errors.Is(err, errKeySize) {
+			t.Errorf("error %v does not wrap errKeySize", err)
+		}
+		if !strings.Contains(err.Error(), "cannot encrypt") {
+			t.Errorf("error %q does not say what went wrong", err)
+		}
+	})
+
+	t.Run("a working AEAD still passes", func(t *testing.T) {
+		// The trial must not reject every backend, or it would refuse every
+		// session rather than the broken ones.
+		probe := randDevice(t)
+		defer probe.Close()
+		s, ok := probe.acceptedSuite(LegacyHandshakeName)
+		if !ok {
+			t.Fatal("a fresh device does not accept the deployed suite")
+		}
+		aead, err := s.NewAEAD(make([]byte, s.AEADKeySize))
+		if err != nil {
+			t.Fatalf("NewAEAD: %v", err)
+		}
+		if err := checkTransportAEAD(s.Name(), aead); err != nil {
+			t.Fatalf("a working AEAD was refused: %v", err)
+		}
+	})
+
+	t.Run("aeadSeal returns an error rather than unwinding the worker", func(t *testing.T) {
+		probe := randDevice(t)
+		defer probe.Close()
+		base, ok := probe.acceptedSuite(LegacyHandshakeName)
+		if !ok {
+			t.Fatal("a fresh device does not accept the deployed suite")
+		}
+		crafted := *base
+		crafted.NewAEAD = func(key []byte) (cipher.AEAD, error) { return panickingAEAD{}, nil }
+
+		out, err := aeadSeal(&crafted, make([]byte, crafted.AEADKeySize), []byte("x"), nil)
+		if err == nil {
+			t.Fatal("aeadSeal returned no error for a backend that panics")
+		}
+		if out != nil {
+			t.Errorf("aeadSeal returned %x alongside an error", out)
+		}
+		if !errors.Is(err, errAEADConstruction) {
+			t.Errorf("error %v is not classed as a build defect", err)
+		}
+	})
+}

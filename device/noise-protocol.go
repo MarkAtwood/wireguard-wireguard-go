@@ -112,6 +112,28 @@ const (
  * It runs once per session rather than per packet. Without it a suite outside
  * these bounds would either overrun a buffer sized from the constants or, in
  * the case of a nonce shorter than the counter, panic in a data-path worker. */
+// trialSeal finds out whether a backend can encrypt at all, converting the
+// panic cipher.AEAD's contract requires into an error.
+//
+// Seal has no error return, so a backend whose wolfCrypt call fails can only
+// panic, and there is no recover anywhere in device/, suitewolf/ or
+// suitewolfstock/. Seal runs in RoutineEncryption and in the handshake
+// workers, all goroutines, and a panic in a goroutine takes the process down.
+// So the one NOT_COMPILED_IN that every other path turns into a logged,
+// greppable error would instead kill the daemon on the first outbound packet,
+// triggered by a remote peer completing a handshake.
+//
+// One trial per session, at the rate handshakes complete rather than packets.
+func trialSeal(name []byte, a cipher.AEAD) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("suite %q cannot encrypt: %v: %w", name, r, errKeySize)
+		}
+	}()
+	_ = a.Seal(nil, make([]byte, a.NonceSize()), nil, nil)
+	return nil
+}
+
 func checkTransportAEAD(name []byte, a cipher.AEAD) error {
 	if n := a.Overhead(); n < MinTransportOverhead || n > MaxTransportOverhead {
 		return fmt.Errorf("suite %q has a %d byte aead tag, this build is built for %d to %d: %w",
@@ -121,7 +143,11 @@ func checkTransportAEAD(name []byte, a cipher.AEAD) error {
 		return fmt.Errorf("suite %q has a %d byte aead nonce, this build is built for %d to %d: %w",
 			name, n, MinTransportNonceSize, MaxTransportNonceSize, errKeySize)
 	}
-	return nil
+	/* Geometry is not enough: an AEAD can report the right lengths and still
+	 * be unable to encrypt, which is what a libwolfssl without the algorithm
+	 * does. Refusing the session here is what keeps that out of the data
+	 * path, where it would be a panic rather than a dropped packet. */
+	return trialSeal(name, a)
 }
 
 const (

@@ -269,7 +269,7 @@ var errInvalidPublicKey = errors.New("invalid public key")
 // caller that reports both at the same level reports one of them wrongly.
 var errAEADConstruction = errors.New("constructing the suite's aead")
 
-func aeadSeal(s *suite.Suite, key, plaintext, aad []byte) ([]byte, error) {
+func aeadSeal(s *suite.Suite, key, plaintext, aad []byte) (out []byte, err error) {
 	if s == nil {
 		return nil, errNoSuite
 	}
@@ -277,6 +277,21 @@ func aeadSeal(s *suite.Suite, key, plaintext, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errAEADConstruction, err)
 	}
+	/* cipher.AEAD gives Seal no error return, so a backend whose wolfCrypt
+	 * call fails can only panic. This runs in the handshake workers, which are
+	 * goroutines, and a panic in a goroutine takes the process down rather
+	 * than failing one handshake -- and a remote peer drives it by completing
+	 * a handshake against a build whose libwolfssl lacks the algorithm.
+	 *
+	 * Recovered here, narrowly around the one call known to panic, rather than
+	 * at the top of the worker: a blanket recover would also swallow genuine
+	 * defects in everything else those goroutines do. The panic stays in the
+	 * AEAD, which is the right shape for the interface. */
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("suite %q could not seal: %v: %w", s.Name(), r, errAEADConstruction)
+		}
+	}()
 	return aead.Seal(nil, make([]byte, aead.NonceSize()), plaintext, aad), nil
 }
 
