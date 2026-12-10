@@ -91,10 +91,16 @@ func LayoutFor(s *suite.Suite) (Layout, error) {
 	if s == nil {
 		return Layout{}, fmt.Errorf("nil suite: %w", ErrLayout)
 	}
-	// Every function field is checked before any is called. A Suite from
-	// Resolve always has all of them, but a hand-built one need not, and this
-	// returning an error rather than panicking is what a caller handing over
-	// a partly filled Suite is entitled to.
+	// Checked before any is called. A Suite from Resolve always has these, but
+	// a hand-built one need not, and this returning an error rather than
+	// panicking is what a caller handing over a partly filled Suite is
+	// entitled to.
+	//
+	// Not every function field. NewMAC and NewHMAC are absent because
+	// LayoutFor reads the suite's MACSize rather than calling them, and the
+	// size guard below is what rejects a MACSize that cannot frame a message.
+	// NewHash is here although LayoutFor does not call it, since a Suite
+	// lacking it cannot run a handshake under the layout this returns.
 	if s.KEX == nil || s.NewHash == nil || s.NewAEAD == nil || s.NewCookieAEAD == nil {
 		return Layout{}, fmt.Errorf("suite is missing a primitive: %w", ErrLayout)
 	}

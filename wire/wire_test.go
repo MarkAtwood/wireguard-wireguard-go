@@ -9,6 +9,7 @@ import (
 	"errors"
 	"hash"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/suite"
@@ -404,22 +405,87 @@ func TestLayoutForRejectsBrokenSuite(t *testing.T) {
 	})
 
 	t.Run("zero sizes", func(t *testing.T) {
-		real, err := suite.Resolve("P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM")
+		resolved, err := suite.Resolve("P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM")
 		if err != nil {
 			t.Fatalf("Resolve: %v", err)
 		}
-		// A working AEAD and hash, but a key exchange reporting no size.
-		s := &suite.Suite{
-			NewHash:     real.NewHash,
-			NewAEAD:     real.NewAEAD,
-			AEADKeySize: real.AEADKeySize,
-			KEX:         zeroKEX{},
+		working, err := resolved.NewAEAD(make([]byte, resolved.AEADKeySize))
+		if err != nil {
+			t.Fatalf("constructing a working aead: %v", err)
 		}
-		if _, err := LayoutFor(s); !errors.Is(err, ErrLayout) {
-			t.Errorf("LayoutFor error = %v, want %v", err, ErrLayout)
+
+		// Every function field supplied, so the nil gate is passed and the
+		// size guard is what rejects these. A suite missing a primitive is
+		// rejected with ErrLayout too, so errors.Is(err, ErrLayout) on its
+		// own cannot tell the two branches apart and does not establish that
+		// the guard ran: the message naming the sizes is what distinguishes
+		// them, and each case below asserts the nil gate was NOT the reason.
+		complete := func() *suite.Suite {
+			return &suite.Suite{
+				NewHash:       resolved.NewHash,
+				NewHMAC:       resolved.NewHMAC,
+				NewMAC:        resolved.NewMAC,
+				MACSize:       resolved.MACSize,
+				NewAEAD:       resolved.NewAEAD,
+				NewCookieAEAD: resolved.NewCookieAEAD,
+				AEADKeySize:   resolved.AEADKeySize,
+				KEX:           resolved.KEX,
+			}
+		}
+		if _, err := LayoutFor(complete()); err != nil {
+			t.Fatalf("the unbroken suite must produce a layout, else these cases prove nothing: %v", err)
+		}
+
+		// One case per quantity the guard reads. MACSize comes from the suite
+		// field; the other three are read off constructed instances.
+		for _, tt := range []struct {
+			name  string
+			spoil func(*suite.Suite)
+			want  string
+		}{
+			{"public key", func(s *suite.Suite) { s.KEX = zeroKEX{} }, "public key 0"},
+			{"aead overhead", func(s *suite.Suite) {
+				s.NewAEAD = func([]byte) (cipher.AEAD, error) {
+					return sizedAEAD{working, 0, working.NonceSize()}, nil
+				}
+			}, "overhead 0"},
+			{"mac", func(s *suite.Suite) { s.MACSize = 0 }, "mac 0"},
+			{"cookie nonce", func(s *suite.Suite) {
+				s.NewCookieAEAD = func([]byte) (cipher.AEAD, error) {
+					return sizedAEAD{working, working.Overhead(), 0}, nil
+				}
+			}, "nonce 0"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				s := complete()
+				tt.spoil(s)
+				_, err := LayoutFor(s)
+				if !errors.Is(err, ErrLayout) {
+					t.Fatalf("LayoutFor error = %v, want %v", err, ErrLayout)
+				}
+				if strings.Contains(err.Error(), "missing a primitive") {
+					t.Fatalf("the nil gate rejected the suite, so the size guard never ran: %v", err)
+				}
+				if !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("LayoutFor error = %q, want it to name %q", err, tt.want)
+				}
+			})
 		}
 	})
 }
+
+// sizedAEAD reports an overhead or a nonce size other than the AEAD it wraps,
+// standing in for a backend that misreports one of the quantities LayoutFor
+// reads off a constructed instance. Embedding leaves Seal and Open, which
+// LayoutFor never calls, honest.
+type sizedAEAD struct {
+	cipher.AEAD
+	overhead  int
+	nonceSize int
+}
+
+func (a sizedAEAD) Overhead() int  { return a.overhead }
+func (a sizedAEAD) NonceSize() int { return a.nonceSize }
 
 // TestCookieReplyFramingFollowsTheAEAD is the fact that decides how a cookie
 // reply has to be routed on receipt.
