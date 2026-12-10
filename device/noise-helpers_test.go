@@ -267,17 +267,39 @@ func TestEveryHashBackendIsReleasable(t *testing.T) {
 	})
 
 	t.Run("mixHash still works, so the deferred release is not premature", func(t *testing.T) {
-		// The release happens at function exit, after Sum. If it were early
-		// the transcript would be zeros and every handshake would fail.
-		dst := make([]byte, 32)
-		before := make([]byte, 32)
-		copy(before, dst)
-		if err := mixHash(s.NewHash, dst, []byte("transcript"), []byte("data")); err != nil {
+		/* Against crypto/sha256, not against itself.
+		 *
+		 * This used to compare dst with a copy of dst taken while dst was a
+		 * fresh zero slice, and then call isZero on it -- which is the same
+		 * check twice, and the only thing either established is "not all
+		 * zeros". mixHash hashing only data, only h, data||h instead of
+		 * h||data, or returning a truncated digest all passed, and no other
+		 * test in device/ pins a transcript hash value: TestNoiseHandshake
+		 * runs two in-repo ends of the same code, so a symmetric mixing bug
+		 * cancels out (WOLFGUARD-AGILITY-ru33.57).
+		 *
+		 * The suite under test is P-256/HKDF-SHA-256/AES-GCM-256, whose hash
+		 * is SHA-256, so H_s(h || data) is exactly sha256(h || data) and the
+		 * standard library is an independent oracle for it. mixHash goes
+		 * through wolfCrypt; crypto/sha256 does not. */
+		const (
+			transcript = "transcript"
+			data       = "data"
+		)
+		want := sha256.Sum256([]byte(transcript + data))
+
+		dst := make([]byte, len(want))
+		if err := mixHash(s.NewHash, dst, []byte(transcript), []byte(data)); err != nil {
 			t.Fatalf("mixHash: %v", err)
 		}
-		if bytes.Equal(dst, before) {
-			t.Fatal("mixHash produced no digest")
+		if !bytes.Equal(dst, want[:]) {
+			t.Fatalf("mixHash = %x, want sha256(h || data) = %x", dst, want)
 		}
+
+		// The release happens at function exit, after Sum. If it were early
+		// the transcript would be zeros, which the comparison above already
+		// catches; named separately because that is the regression this
+		// subtest was added for.
 		if isZero(dst) {
 			t.Fatal("mixHash produced zeros, so the hash was released before Sum")
 		}
