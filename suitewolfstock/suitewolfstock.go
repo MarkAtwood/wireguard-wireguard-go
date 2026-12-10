@@ -26,6 +26,7 @@
 package suitewolfstock
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"crypto/subtle"
 	"errors"
@@ -297,8 +298,7 @@ func NewBLAKE2s128MAC(key []byte) (hash.Hash, error) {
 		return nil, fmt.Errorf("blake2s mac key is %d bytes, need 1 to %d: %w",
 			len(key), blake2sHashSize, ErrKeySize)
 	}
-	owned := make([]byte, len(key))
-	copy(owned, key)
+	owned := bytes.Clone(key)
 	h := &blake2sHash{size: blake2sMACSize, keyed: owned}
 	h.Reset()
 	if h.err != nil {
@@ -634,8 +634,7 @@ func NewChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
 	if len(key) != chachaKeySize {
 		return nil, fmt.Errorf("key is %d bytes, need %d: %w", len(key), chachaKeySize, ErrKeySize)
 	}
-	owned := make([]byte, len(key))
-	copy(owned, key)
+	owned := bytes.Clone(key)
 	return &chachaPoly{key: owned}, nil
 }
 
@@ -769,8 +768,7 @@ func NewXChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
 	if len(key) != chachaKeySize {
 		return nil, fmt.Errorf("key is %d bytes, need %d: %w", len(key), chachaKeySize, ErrKeySize)
 	}
-	owned := make([]byte, len(key))
-	copy(owned, key)
+	owned := bytes.Clone(key)
 	return &xchachaPoly{key: owned}, nil
 }
 

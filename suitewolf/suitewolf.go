@@ -22,6 +22,7 @@
 package suitewolf
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"errors"
 	"fmt"
@@ -263,8 +264,7 @@ func NewAESGCM(key []byte) (cipher.AEAD, error) {
 	if len(key) != aesGCM256KeySize {
 		return nil, fmt.Errorf("got %d bytes, need %d: %w", len(key), aesGCM256KeySize, ErrKeySize)
 	}
-	owned := make([]byte, len(key))
-	copy(owned, key)
+	owned := bytes.Clone(key)
 	return &aesGCM{key: owned}, nil
 }
 
@@ -698,8 +698,7 @@ func newHMAC(hashType, size int) func(key []byte) (hash.Hash, error) {
 			wolfSSL.Wc_HmacFreeAllocAligned(h.ctx)
 			return nil, wcErr("Wc_HmacInit", ret)
 		}
-		owned := make([]byte, len(key))
-		copy(owned, key)
+		owned := bytes.Clone(key)
 		// On the KDF path this buffer is the HKDF chaining key or pseudorandom
 		// key -- the value the session keys are expanded from -- so no failure
 		// path may drop it unwiped. Ownership passes to h.key on success,
