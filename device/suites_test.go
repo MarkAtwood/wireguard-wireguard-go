@@ -708,15 +708,26 @@ func TestEveryHandshakeFitsTheReceiveBuffer(t *testing.T) {
 	device := randDevice(t)
 	defer device.Close()
 
-	for _, name := range []string{sha384SuiteName, legacyDynamicName} {
+	/* Fatal, not logged. An AcceptSuite failure used to be t.Logf, so the
+	 * test proceeded on whatever remained and the only floor was "at least
+	 * one suite" -- which the seeded deployed suite satisfies on its own.
+	 * With both names unresolvable it still passed, reporting the loss of two
+	 * thirds of its stated coverage in -v output only. This file sets the
+	 * opposite standard 130 lines up, where a precondition failure is
+	 * deliberately t.Fatalf because a skip "silently retires the only
+	 * regression guard behind one line of -v output and a green run"
+	 * (WOLFGUARD-AGILITY-ru33.78). */
+	extra := []string{sha384SuiteName, legacyDynamicName}
+	for _, name := range extra {
 		if _, err := device.AcceptSuite([]byte(name)); err != nil {
-			t.Logf("skipping %q: %v", name, err)
+			t.Fatalf("accepting %q: %v", name, err)
 		}
 	}
 
 	accepted, _ := device.suiteConfig()
-	if len(accepted) == 0 {
-		t.Fatal("no suites accepted, so this proves nothing")
+	if want := len(extra) + 1; len(accepted) != want {
+		t.Fatalf("%d suites accepted (%v), want %d: the seeded suite plus %v",
+			len(accepted), accepted, want, extra)
 	}
 	got := device.maxHandshakeSize()
 	if got == 0 {
@@ -728,6 +739,16 @@ func TestEveryHandshakeFitsTheReceiveBuffer(t *testing.T) {
 	}
 	t.Logf("largest handshake across %d accepted suites: %d bytes, receive buffer %d",
 		len(accepted), got, MaxMessageSize)
+
+	/* Recorded rather than asserted: the margin is about 200x, so no suite
+	 * the registry can express can fail the check above. What this test is
+	 * worth is therefore mostly the count assertion -- that every suite the
+	 * build can resolve still resolves -- rather than the bound itself. The
+	 * doc already concedes the property is a constant being generous. */
+	if got*8 > MaxMessageSize {
+		t.Logf("the margin has narrowed to %dx; the bound is becoming a real constraint",
+			MaxMessageSize/got)
+	}
 }
 
 // TestResponseResolutionChecksTheResolvedSuitesLength covers the gap between
