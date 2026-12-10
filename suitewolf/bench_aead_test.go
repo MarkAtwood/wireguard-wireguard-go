@@ -10,8 +10,16 @@ import (
 // transport path pads to.
 const payload = 1424
 
-// BenchmarkSealInPlaceRaw is the transport path as it stands: a wolfCrypt
-// context allocated, keyed and freed per packet, encrypting in place.
+// BenchmarkSealInPlaceRaw calls go-wolfssl's APPENDED-TAG entry point, which
+// is NOT the one the transport path uses.
+//
+// Kept because it brackets the cgo cost of a context per packet, but it is
+// about 1.8x the real path for a reason that has nothing to do with aliasing:
+// the transport calls Wc_AesGcmEncrypt, this calls
+// Wc_AesGcm_Appended_Tag_Encrypt, and that wrapper allocates whenever
+// outCipher is shorter than len+16, which is how this benchmark calls it. Do
+// not read the gap between this and the AEAD benchmarks as the cost of going
+// through cipher.AEAD.
 func BenchmarkSealInPlaceRaw(b *testing.B) {
 	key := make([]byte, 32)
 	nonce := make([]byte, 16)
@@ -28,8 +36,13 @@ func BenchmarkSealInPlaceRaw(b *testing.B) {
 	}
 }
 
-// BenchmarkSealThroughAEAD is the same work through the suite's cipher.AEAD,
-// which is what making the data path suite-driven would use.
+// BenchmarkSealThroughAEAD seals through the suite's cipher.AEAD with a dst
+// that HAS spare capacity, so SliceForAppend takes the cap branch.
+//
+// It and BenchmarkSealInPlaceAEAD therefore report the same number and have
+// to: the only difference between them is whether the appended region aliases
+// the input, which is free. Neither brackets jd8h.7 on its own -- see
+// BenchmarkSealAllocatingDst, which is the shape that change removed.
 func BenchmarkSealThroughAEAD(b *testing.B) {
 	Register()
 	aead, err := NewAESGCM(make([]byte, 32))
@@ -85,6 +98,59 @@ func BenchmarkOpenInPlaceAEAD(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		copy(work, sealed)
 		if _, err := aead.Open(work[:0], nonce, work, nil); err != nil {
+			b.Fatalf("open: %v", err)
+		}
+	}
+}
+
+// BenchmarkSealAllocatingDst is the shape jd8h.7 removed: a dst with no spare
+// capacity, so SliceForAppend must allocate and copy.
+//
+// This is the benchmark that brackets the change, and the file had none. The
+// two in-place benchmarks above both pass a dst WITH capacity, so reverting
+// the backend to a scratch buffer would move no number in this file and the
+// per-packet path -- the one loop whose throughput is the product -- would
+// have no committed guard.
+//
+// What distinguishes it is ALLOCATION, not in-place-ness, which is what the
+// name says. Compare its B/op against the two above rather than its ns/op:
+// this machine swings two to three times on identical code, which is why
+// ed18277's claimed "~1250 to ~720 ns/op" is not reproducible and should not
+// have been reported as a result. The allocation half of that claim is
+// reproducible and is the substance.
+func BenchmarkSealAllocatingDst(b *testing.B) {
+	Register()
+	aead, err := NewAESGCM(make([]byte, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	plaintext := make([]byte, payload)
+
+	b.SetBytes(payload)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		// nil dst: no capacity to append into, so the backend allocates the
+		// payload plus the tag, once per packet, exactly as the pre-jd8h.7
+		// scratch buffer did.
+		_ = aead.Seal(nil, nonce, plaintext, nil)
+	}
+}
+
+// BenchmarkOpenAllocatingDst is the same bracket for the receive direction.
+func BenchmarkOpenAllocatingDst(b *testing.B) {
+	Register()
+	aead, err := NewAESGCM(make([]byte, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	sealed := aead.Seal(nil, nonce, make([]byte, payload), nil)
+
+	b.SetBytes(payload)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := aead.Open(nil, nonce, sealed, nil); err != nil {
 			b.Fatalf("open: %v", err)
 		}
 	}
