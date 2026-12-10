@@ -319,6 +319,11 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	if err != nil {
 		return nil, err
 	}
+	/* The raw Diffie-Hellman output, on GC-recyclable heap until it is
+	 * overwritten. Every other secret in this function is zeroed and the pair
+	 * in ConsumeMessageResponse zeroes theirs, so this is a gap rather than
+	 * an exception. */
+	defer setZero(ss)
 	key := make([]byte, peerSuite.AEADKeySize)
 	defer setZero(key)
 	if err := KDF2(
@@ -426,6 +431,7 @@ func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	if err != nil {
 		return nil
 	}
+	defer setZero(ss)
 	if err := KDF2(s.NewHMAC, chainKey, key, chainKey, ss); err != nil {
 		return nil
 	}
@@ -585,13 +591,19 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	if err != nil {
 		return nil, err
 	}
-	if err := handshake.mixKey(ss); err != nil {
+	err = handshake.mixKey(ss)
+	/* Zeroed before the variable is reused, not with a defer: the second
+	 * assignment below would otherwise leave this first secret unreachable
+	 * and unzeroed, with the deferred call clearing only the second. */
+	setZero(ss)
+	if err != nil {
 		return nil, err
 	}
 	ss, err = handshake.localEphemeral.sharedSecret(kex, handshake.remoteStatic)
 	if err != nil {
 		return nil, err
 	}
+	defer setZero(ss)
 	if err := handshake.mixKey(ss); err != nil {
 		return nil, err
 	}
@@ -754,7 +766,26 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		if err != nil {
 			return false
 		}
-		if !bytes.Equal(sealedEmpty, msg.Empty) {
+		/* Constant time. This is the one tag comparison in the handshake that
+		 * does not go through an AEAD's own Open, which compares internally,
+		 * and a failure here leaves the handshake state untouched: the state
+		 * write below runs only when ok is true, and the guard above requires
+		 * only handshakeInitiationCreated, which a failed attempt does not
+		 * clear. So an attacker holding a live receiver index can submit
+		 * response after response against one unchanged state, which is the
+		 * access pattern a timing attack on a tag comparison needs.
+		 *
+		 * The Seal-and-compare shape is inherited -- wolfcrypt-fips already
+		 * compared with bytes.Equal -- but the line was rewritten here to go
+		 * through the suite's AEAD, so the comparison is this range's to fix.
+		 * ConstantCompare is what mac1, mac2 and key equality already use. */
+		/* Lengths first, then the comparison, and == 1 because
+		 * ConstantCompare answers 1 for equal. Comparing before checking the
+		 * lengths would ask it to read len(sealedEmpty) bytes out of a
+		 * shorter msg.Empty; the binding guards that by answering 0, but
+		 * relying on a guard to mean "unequal" reads as a bug. */
+		if len(sealedEmpty) != len(msg.Empty) ||
+			wolfSSL.ConstantCompare(sealedEmpty, msg.Empty, len(sealedEmpty)) != 1 {
 			return false
 		}
 		return mixHash(s.NewHash, hash, hash, msg.Empty) == nil

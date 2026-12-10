@@ -6,6 +6,7 @@
 package device
 
 import (
+	"bytes"
 	"crypto/rand"
 	"fmt"
 	"go/ast"
@@ -453,4 +454,81 @@ func mustLayout(tb testing.TB, s *suite.Suite) wire.Layout {
 		tb.Fatalf("LayoutFor %q: %v", s.Name(), err)
 	}
 	return layout
+}
+
+// TestTamperedResponseEmptyIsRefused covers the response's transcript
+// authentication after that comparison was made constant time.
+//
+// The comparison itself is not observable from a test; what is observable is
+// that it still refuses, and that a refusal leaves the handshake state intact
+// so a legitimate response can follow. That second property is why the
+// comparison had to be constant time: a failed attempt does not clear
+// handshakeInitiationCreated, so an attacker with a live receiver index can
+// submit response after response against one unchanged state, which is the
+// repetition a timing attack needs.
+func TestTamperedResponseEmptyIsRefused(t *testing.T) {
+	initiator := randDevice(t)
+	responder := randDevice(t)
+	defer initiator.Close()
+	defer responder.Close()
+
+	peerOfInitiator, err := initiator.NewPeer(responder.staticIdentity.privateKey.publicKeyOrFatal(t))
+	if err != nil {
+		t.Fatalf("adding the responder as a peer: %v", err)
+	}
+	peerOfResponder, err := responder.NewPeer(initiator.staticIdentity.privateKey.publicKeyOrFatal(t))
+	if err != nil {
+		t.Fatalf("adding the initiator as a peer: %v", err)
+	}
+	peerOfInitiator.Start()
+	peerOfResponder.Start()
+
+	initiation, err := initiator.CreateMessageInitiation(peerOfInitiator)
+	if err != nil {
+		t.Fatalf("CreateMessageInitiation: %v", err)
+	}
+	/* Over the wire and back, the way the receive path resolves it, so the
+	 * encoding is exercised rather than skipped. */
+	sendSuite, sendLayout := peerOfInitiator.handshake.suiteInForce()
+	packet, err := sendLayout.AppendInitiation(nil, initiation)
+	if err != nil {
+		t.Fatalf("AppendInitiation: %v", err)
+	}
+	packet = withWireName(t, sendSuite, packet)
+	recvSuite, recvLayout, body, ok := responder.suiteForInitiation(packet)
+	if !ok {
+		t.Fatalf("the responder resolved no suite for a %d byte initiation", len(packet))
+	}
+	decoded, err := recvLayout.ParseInitiation(body)
+	if err != nil {
+		t.Fatalf("ParseInitiation: %v", err)
+	}
+	if responder.ConsumeMessageInitiation(recvSuite, decoded) == nil {
+		t.Fatal("the responder rejected a genuine initiation")
+	}
+	response, err := responder.CreateMessageResponse(peerOfResponder)
+	if err != nil {
+		t.Fatalf("CreateMessageResponse: %v", err)
+	}
+
+	// Flip a bit in the authenticated empty field.
+	tampered := *response
+	tampered.Empty = bytes.Clone(response.Empty)
+	if len(tampered.Empty) == 0 {
+		t.Fatal("the response carries no empty field to tamper with")
+	}
+	tampered.Empty[0] ^= 0x01
+
+	if initiator.ConsumeMessageResponse(sendSuite, &tampered) != nil {
+		t.Fatal("a tampered empty field was accepted")
+	}
+
+	// Repeatable: the state survived, so the genuine response still works.
+	// This is the property that makes the comparison timing-sensitive.
+	if initiator.ConsumeMessageResponse(sendSuite, &tampered) != nil {
+		t.Fatal("a second tampered response was accepted")
+	}
+	if peer := initiator.ConsumeMessageResponse(sendSuite, response); peer == nil {
+		t.Fatal("the genuine response was refused after a tampered one, so the state did not survive")
+	}
 }
