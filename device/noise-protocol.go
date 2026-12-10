@@ -809,8 +809,33 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 // under some other accepted suite's layout is not an answer to this handshake
 // and is dropped rather than mixed into its transcript.
 func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageResponse) *Peer {
-	if s == nil || msg.Type != MessageResponseType {
-		return nil
+	peer, err := device.consumeMessageResponse(s, msg)
+	switch {
+	case err == nil:
+		return peer
+	case errors.Is(err, errRejected):
+		device.log.Verbosef("ConsumeMessageResponse: %v", err)
+	default:
+		device.log.Errorf("ConsumeMessageResponse: %v", err)
+	}
+	return nil
+}
+
+// consumeMessageResponse is ConsumeMessageResponse with the error kept.
+//
+// Every exit names its reason. Before this the body was a closure returning
+// bool with thirteen bare "return false" statements, so the caller saw one nil
+// *Peer for a forged packet, for a libwolfssl without the suite's AEAD, and
+// for a hash that could not finalise alike -- all logged once at Verbosef,
+// which is off at the default level. mxp3.13 fixed exactly this on the
+// initiation path and left the twin (WOLFGUARD-AGILITY-ru33.23).
+func (device *Device) consumeMessageResponse(s *suite.Suite, msg *MessageResponse) (*Peer, error) {
+	if s == nil {
+		return nil, errNoSuite
+	}
+	if msg.Type != MessageResponseType {
+		return nil, fmt.Errorf("message type is %d, want %d: %w",
+			msg.Type, MessageResponseType, errRejected)
 	}
 
 	// lookup handshake by receiver
@@ -818,7 +843,7 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 	lookup := device.indexTable.Lookup(msg.Receiver)
 	handshake := lookup.handshake
 	if handshake == nil {
-		return nil
+		return nil, fmt.Errorf("no handshake holds receiver index %d: %w", msg.Receiver, errRejected)
 	}
 
 	var hash, chainKey []byte
@@ -827,7 +852,7 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		setZero(chainKey)
 	}()
 
-	ok := func() bool {
+	err := func() error {
 		/* The identity is taken before the handshake, which is the order every
 		 * other path in this package uses and the order this one inverted.
 		 * SetPrivateKey holds the identity for writing and then takes each
@@ -845,10 +870,19 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		defer handshake.mutex.RUnlock()
 
 		if handshake.state != handshakeInitiationCreated {
-			return false
+			return fmt.Errorf("handshake state is %d, want %d: %w",
+				handshake.state, handshakeInitiationCreated, errRejected)
 		}
 		if handshake.suite != s {
-			return false
+			/* The state check above means setSuite has run, so the handshake
+			 * has a suite; named defensively anyway, because a nil deref here
+			 * would be a panic in a handshake worker. */
+			running := []byte("none")
+			if handshake.suite != nil {
+				running = handshake.suite.Name()
+			}
+			return fmt.Errorf("response decoded under %q, but the handshake is running under %q: %w",
+				s.Name(), running, errRejected)
 		}
 
 		// finish 3-way DH
@@ -857,35 +891,35 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		chainKey = make([]byte, len(handshake.chainKey))
 
 		if err := mixHash(s.NewHash, hash, handshake.hash, msg.Ephemeral); err != nil {
-			return false
+			return fmt.Errorf("mixing the responder's ephemeral into the transcript: %w", err)
 		}
 		if err := mixKey(s.NewHMAC, chainKey, handshake.chainKey, msg.Ephemeral); err != nil {
-			return false
+			return fmt.Errorf("mixing the responder's ephemeral into the chain key: %w", err)
 		}
 
 		var msgEphemeralKey NoisePublicKey
 		if err := msgEphemeralKey.SetBytes(msg.Ephemeral); err != nil {
-			return false
+			return fmt.Errorf("the responder's ephemeral is unusable: %w: %w", err, errRejected)
 		}
 
 		ss, err := handshake.localEphemeral.sharedSecret(s.KEX, msgEphemeralKey)
 		if err != nil {
-			return false
+			return fmt.Errorf("ephemeral-ephemeral exchange with the responder's point: %w: %w", err, errRejected)
 		}
 		err = mixKey(s.NewHMAC, chainKey, chainKey, ss)
 		setZero(ss)
 		if err != nil {
-			return false
+			return fmt.Errorf("mixing the ephemeral-ephemeral secret into the chain key: %w", err)
 		}
 
 		ss, err = device.staticIdentity.privateKey.sharedSecret(s.KEX, msgEphemeralKey)
 		if err != nil {
-			return false
+			return fmt.Errorf("static-ephemeral exchange with the responder's point: %w: %w", err, errRejected)
 		}
 		err = mixKey(s.NewHMAC, chainKey, chainKey, ss)
 		setZero(ss)
 		if err != nil {
-			return false
+			return fmt.Errorf("mixing the static-ephemeral secret into the chain key: %w", err)
 		}
 
 		// add preshared key (psk)
@@ -905,10 +939,10 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 			chainKey,
 			handshake.presharedKey[:],
 		); err != nil {
-			return false
+			return fmt.Errorf("deriving the empty field's key from the preshared key: %w", err)
 		}
 		if err := mixHash(s.NewHash, hash, hash, tau); err != nil {
-			return false
+			return fmt.Errorf("mixing the preshared key's chaining value into the transcript: %w", err)
 		}
 
 		// authenticate transcript
@@ -918,7 +952,14 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		 * whatever the suite produced rather than a fixed-size buffer. */
 		sealedEmpty, err := aeadSeal(s, key, nil, hash)
 		if err != nil {
-			return false
+			/* Unwrapped, like consumeMessageInitiation's two aeadOpen sites.
+			 * aeadSeal reports a libwolfssl without the suite's algorithm --
+			 * and a Seal that panicked for the same reason -- as
+			 * errAEADConstruction, which is this build's defect and must not
+			 * be filed under errRejected where the default log level hides
+			 * it. This is the sibling branch mxp3.13 fixed and missed
+			 * (WOLFGUARD-AGILITY-ru33.23). */
+			return err
 		}
 		/* Constant time. This is the one tag comparison in the handshake that
 		 * does not go through an AEAD's own Open, which compares internally,
@@ -940,13 +981,16 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		 * relying on a guard to mean "unequal" reads as a bug. */
 		if len(sealedEmpty) != len(msg.Empty) ||
 			wolfSSL.ConstantCompare(sealedEmpty, msg.Empty, len(sealedEmpty)) != 1 {
-			return false
+			return fmt.Errorf("the empty field does not authenticate: %w", errRejected)
 		}
-		return mixHash(s.NewHash, hash, hash, msg.Empty) == nil
+		if err := mixHash(s.NewHash, hash, hash, msg.Empty); err != nil {
+			return fmt.Errorf("mixing the empty field into the transcript: %w", err)
+		}
+		return nil
 	}()
 
-	if !ok {
-		return nil
+	if err != nil {
+		return nil, err
 	}
 
 	// update handshake state
@@ -961,7 +1005,7 @@ func (device *Device) ConsumeMessageResponse(s *suite.Suite, msg *MessageRespons
 
 	handshake.mutex.Unlock()
 
-	return lookup.peer
+	return lookup.peer, nil
 }
 
 /* Derives a new keypair from the current handshake state

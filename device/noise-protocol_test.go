@@ -289,8 +289,8 @@ func TestAEADConstructionFailureIsADefectNotARejection(t *testing.T) {
 		if errors.Is(err, errRejected) {
 			t.Error("a build defect is classed as a packet rejection, so it logs below the default level")
 		}
-		if !errors.Is(err, errNoAlgorithm) {
-			t.Error("the underlying wolfCrypt reason was lost")
+		if !strings.Contains(err.Error(), "NOT_COMPILED_IN") {
+			t.Errorf("the underlying wolfCrypt reason was lost from %v", err)
 		}
 	})
 
@@ -453,4 +453,125 @@ func TestTrialSealUsesANonceTheCounterCannotProduce(t *testing.T) {
 	if isZero(trial[:TransportNonceCounterOffset]) {
 		t.Errorf("trial nonce %x has all-zero bytes below the counter offset, so some counter value reproduces it", trial)
 	}
+}
+
+// TestResponseRefusalsAreClassified covers the sibling of the mxp3.13 fix.
+//
+// consumeMessageInitiation separates "this packet is forged or not for us"
+// from "this build is broken", so a libwolfssl without the suite's algorithm
+// is reported at Errorf instead of being filed under the quiet path. The
+// response path had none of it: thirteen bare "return false" statements in a
+// closure, all arriving at the caller as one nil *Peer and logged once at
+// Verbosef, which is off at the default level
+// (WOLFGUARD-AGILITY-ru33.23).
+//
+// The initiator's own CreateMessageInitiation does not expose the same build
+// defect, because the two paths seal different payload lengths and go-wolfssl
+// branches on exactly that: the initiation seals a non-empty static key
+// through the one-shot API, the response's empty field goes through the
+// incremental one. So a build could emit initiations and silently drop every
+// response.
+func TestResponseRefusalsAreClassified(t *testing.T) {
+	// An initiation leaves the handshake in handshakeInitiationCreated with a
+	// suite and a receiver index, which is the state a response is consumed
+	// against.
+	setup := func(t *testing.T, breakAEAD bool) (*Device, *MessageResponse, *suite.Suite) {
+		t.Helper()
+		dev := randDevice(t)
+		t.Cleanup(dev.Close)
+
+		remote, err := newPrivateKey(testKEX())
+		if err != nil {
+			t.Fatalf("generating a remote key: %v", err)
+		}
+		peer, err := dev.NewPeer(remote.publicKeyOrFatal(t))
+		if err != nil {
+			t.Fatalf("adding a peer: %v", err)
+		}
+		peer.Start()
+
+		msg1, err := dev.CreateMessageInitiation(peer)
+		if err != nil {
+			t.Fatalf("creating an initiation: %v", err)
+		}
+
+		// The suite is compared by identity, so the crafted copy has to be
+		// the one the handshake is running under.
+		running, _ := peer.handshake.suiteInForce()
+		crafted := *running
+		if breakAEAD {
+			/* Panicking rather than refusing construction. A suite whose
+			 * NewAEAD fails outright never gets this far: setSuite derives
+			 * the layout, and wire.LayoutFor builds the AEAD to read its
+			 * overhead. What reaches the seal is a backend that constructs
+			 * and then cannot encrypt, which is what wolfCrypt does when the
+			 * algorithm is not compiled in -- cipher.AEAD gives Seal no error
+			 * return, so panicking is the only thing it can do. aeadSeal
+			 * recovers it and reports errAEADConstruction. */
+			crafted.NewAEAD = func(key []byte) (cipher.AEAD, error) { return panickingAEAD{}, nil }
+		}
+		peer.handshake.mutex.Lock()
+		err = peer.handshake.setSuite(&crafted)
+		peer.handshake.mutex.Unlock()
+		if err != nil {
+			t.Fatalf("setting the crafted suite: %v", err)
+		}
+		_, craftedLayout := peer.handshake.suiteInForce()
+
+		// A real point, so execution reaches the AEAD rather than dying at
+		// the key exchange on a zeroed ephemeral.
+		ephSK, err := newPrivateKey(testKEX())
+		if err != nil {
+			t.Fatalf("generating an ephemeral: %v", err)
+		}
+		return dev, &MessageResponse{
+			Type:      MessageResponseType,
+			Receiver:  msg1.Sender,
+			Ephemeral: ephSK.publicKeyOrFatal(t).Bytes(),
+			Empty:     make([]byte, craftedLayout.AEADOverhead),
+		}, &crafted
+	}
+
+	t.Run("a construction failure is not classed as a rejection", func(t *testing.T) {
+		dev, msg, s := setup(t, true)
+		_, err := dev.consumeMessageResponse(s, msg)
+		if err == nil {
+			t.Fatal("a response was accepted with an unbuildable AEAD")
+		}
+		if !errors.Is(err, errAEADConstruction) {
+			t.Fatalf("error %v does not wrap errAEADConstruction", err)
+		}
+		if errors.Is(err, errRejected) {
+			t.Error("a build defect is classed as a packet rejection, so it logs below the default level")
+		}
+		if !strings.Contains(err.Error(), "NOT_COMPILED_IN") {
+			t.Errorf("the underlying wolfCrypt reason was lost from %v", err)
+		}
+	})
+
+	t.Run("an authentication failure is still a rejection", func(t *testing.T) {
+		// The classification must still send a forged packet to the quiet
+		// path, or this would hand an unauthenticated sender a log it can
+		// pace -- the defect jd8h.9 was about.
+		dev, msg, s := setup(t, false)
+		_, err := dev.consumeMessageResponse(s, msg)
+		if err == nil {
+			t.Fatal("a response with an all-zero empty field authenticated")
+		}
+		if !errors.Is(err, errRejected) {
+			t.Errorf("a forged response is reported as %v, which does not wrap errRejected", err)
+		}
+		if errors.Is(err, errAEADConstruction) {
+			t.Error("a forged response is reported as this build's defect")
+		}
+	})
+
+	t.Run("an unknown receiver index is a rejection", func(t *testing.T) {
+		dev, msg, s := setup(t, false)
+		msg.Receiver = ^msg.Receiver
+		_, err := dev.consumeMessageResponse(s, msg)
+		if !errors.Is(err, errRejected) {
+			t.Errorf("an unknown receiver index is reported as %v", err)
+		}
+	})
 }
