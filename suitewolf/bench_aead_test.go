@@ -20,6 +20,14 @@ const payload = 1424
 // outCipher is shorter than len+16, which is how this benchmark calls it. Do
 // not read the gap between this and the AEAD benchmarks as the cost of going
 // through cipher.AEAD.
+//
+// Every one of the four results is checked, which for a benchmark is not
+// pedantry: a build that omits AES-GCM returns NOT_COMPILED_IN from each of
+// these calls, and an unchecked loop then times a sequence of failing no-ops
+// and reports a plausible ns/op and MB/s. A comparison against that number
+// measures nothing. An --enable-fips build omits more algorithms, not fewer,
+// so this is the likelier case rather than the exotic one. The cost is one
+// branch against a cgo call, which does not move the number.
 func BenchmarkSealInPlaceRaw(b *testing.B) {
 	key := make([]byte, 32)
 	nonce := make([]byte, 16)
@@ -28,9 +36,19 @@ func BenchmarkSealInPlaceRaw(b *testing.B) {
 	b.SetBytes(payload)
 	for i := 0; i < b.N; i++ {
 		aes := wolfSSL.Wc_AesAllocAligned()
-		wolfSSL.Wc_AesInit(aes, nil, wolfSSL.INVALID_DEVID)
-		wolfSSL.Wc_AesGcmSetKey(aes, key, len(key))
-		wolfSSL.Wc_AesGcm_Appended_Tag_Encrypt(aes, buf, buf[:payload], nonce, nil)
+		if aes == nil {
+			b.Fatal("Wc_AesAllocAligned returned nil")
+		}
+		if ret := wolfSSL.Wc_AesInit(aes, nil, wolfSSL.INVALID_DEVID); ret != 0 {
+			b.Fatalf("Wc_AesInit: %d", ret)
+		}
+		if ret := wolfSSL.Wc_AesGcmSetKey(aes, key, len(key)); ret != 0 {
+			b.Fatalf("Wc_AesGcmSetKey: %d", ret)
+		}
+		if _, ret := wolfSSL.Wc_AesGcm_Appended_Tag_Encrypt(aes, buf, buf[:payload],
+			nonce, nil); ret != 0 {
+			b.Fatalf("Wc_AesGcm_Appended_Tag_Encrypt: %d", ret)
+		}
 		wolfSSL.Wc_AesFree(aes)
 		wolfSSL.Wc_AesFreeAllocAligned(aes)
 	}
