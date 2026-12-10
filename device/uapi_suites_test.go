@@ -64,20 +64,97 @@ func uapiValues(lines []string, key string) []string {
 // extracted: the device's accept set and local suite, and each peer's identity
 // and pinned suite. public_key is kept because it is what opens a peer section,
 // so a pinned suite without it would be read as a device line.
+// uapiSuiteNotConfig is the set of keys IpcGet emits that IpcSet cannot take:
+// read-only statistics, and a listen_port a second device cannot bind.
+//
+// Stated as what to STRIP rather than what to keep. This was a five-key
+// whitelist with no default, which silently dropped every key not on it --
+// including identifier and peer_identifier, which ARE configuration and which
+// the dump does emit. Two subtests named for the dump re-applying therefore
+// never replayed those lines; one of them substituted a line it built from the
+// in-memory value, so it compared that value against itself
+// (WOLFGUARD-AGILITY-ru33.60, WOLFGUARD-AGILITY-ru33.77).
+//
+// Inverted, a newly emitted configuration key defaults to being replayed. That
+// is the direction the failure should fall: a key that ought to be stripped
+// and is not makes IpcSet refuse it loudly, where a key that ought to be
+// replayed and is not makes a round-trip test pass while the device dumps a
+// configuration its own IpcSet rejects -- the jd8h.6 and mxp3.14 failure mode.
+var uapiSuiteNotConfig = map[string]bool{
+	"listen_port":                   true,
+	"fwmark":                        true,
+	"tx_bytes":                      true,
+	"rx_bytes":                      true,
+	"last_handshake_time_sec":       true,
+	"last_handshake_time_nsec":      true,
+	"protocol_version":              true,
+	"endpoint":                      true,
+	"persistent_keepalive_interval": true,
+	"allowed_ip":                    true,
+}
+
 func uapiSuiteLines(conf string) string {
 	var out strings.Builder
 	for _, line := range strings.Split(strings.TrimRight(conf, "\n"), "\n") {
-		switch key, _, _ := strings.Cut(line, "="); key {
-		// replace_suites is kept deliberately: without it the extract is
-		// additive and re-applies onto whatever a fresh device seeded, which
-		// is the defect jd8h.4 was about. A retired suite would come back and
-		// the round-trip tests would not notice.
-		case "replace_suites", "accept_suite", "local_suite", "public_key", "suite":
-			out.WriteString(line)
-			out.WriteByte('\n')
+		if line == "" {
+			continue
 		}
+		key, _, _ := strings.Cut(line, "=")
+		/* replace_suites is kept deliberately: without it the extract is
+		 * additive and re-applies onto whatever a fresh device seeded, which
+		 * is the defect jd8h.4 was about. A retired suite would come back and
+		 * the round-trip tests would not notice. */
+		if uapiSuiteNotConfig[key] {
+			continue
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
 	}
 	return out.String()
+}
+
+// TestUAPISuiteLinesReplaysEveryConfigurationKey pins the helper itself.
+//
+// Every key IpcGet can emit is either configuration, and must survive into the
+// replay, or a read-only value IpcSet refuses, and must be stripped. A key that
+// is neither listed nor replayable is what made two round-trip subtests
+// vacuous, so the classification is asserted rather than assumed.
+func TestUAPISuiteLinesReplaysEveryConfigurationKey(t *testing.T) {
+	// Every sendf key in device/uapi.go, as of this commit.
+	emitted := []string{
+		"accept_suite", "allowed_ip", "endpoint", "fwmark", "identifier",
+		"last_handshake_time_nsec", "last_handshake_time_sec", "listen_port",
+		"local_suite", "peer_identifier", "persistent_keepalive_interval",
+		"protocol_version", "replace_suites", "rx_bytes", "suite", "tx_bytes",
+	}
+	wantReplayed := map[string]bool{
+		"accept_suite": true, "identifier": true, "local_suite": true,
+		"peer_identifier": true, "replace_suites": true, "suite": true,
+		"public_key": true,
+	}
+
+	var conf strings.Builder
+	for _, k := range emitted {
+		conf.WriteString(k + "=x\n")
+	}
+	got := uapiSuiteLines(conf.String())
+
+	for _, k := range emitted {
+		present := strings.Contains(got, k+"=x\n")
+		if want := wantReplayed[k]; present != want {
+			if want {
+				t.Errorf("%q is configuration but was stripped from the replay", k)
+			} else {
+				t.Errorf("%q is read-only but survived into the replay, where IpcSet refuses it", k)
+			}
+		}
+	}
+
+	// public_key is kept because it opens a peer section: a pinned suite
+	// without it would be read as a device line.
+	if !strings.Contains(uapiSuiteLines("public_key=ab\n"), "public_key=ab") {
+		t.Error("public_key was stripped, so peer lines would attach to the device section")
+	}
 }
 
 // peerLine formats the UAPI lines that configure one peer.

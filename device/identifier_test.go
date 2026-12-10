@@ -534,11 +534,21 @@ func TestIdentifierGrammarIsEnforcedAtBothSetters(t *testing.T) {
 		if err != nil {
 			t.Fatalf("IpcGet: %v", err)
 		}
-		// Every emitted identifier line is one line, so replaying the dump
-		// yields the same identifier rather than a stray directive.
+		/* The DUMP is replayed, not a line the test builds. This used to
+		 * append "identifier=" + the in-memory value, while uapiSuiteLines
+		 * stripped the identifier line the dump had emitted -- so the
+		 * assertion compared the in-memory value against itself and the
+		 * emitted line was parsed by nothing. Any corruption of it that is
+		 * not a prefix change went undetected, and the restored device would
+		 * derive a different opening transcript with no peer completing a
+		 * handshake, which is the failure this subtest names
+		 * (WOLFGUARD-AGILITY-ru33.77). */
 		restored := randDevice(t)
 		defer restored.Close()
-		if err := restored.IpcSet(uapiSuiteLines(conf) + "identifier=" + string(id) + "\n"); err != nil {
+		if !strings.Contains(uapiSuiteLines(conf), "identifier=") {
+			t.Fatal("the replay carries no identifier line, so this proves nothing")
+		}
+		if err := restored.IpcSet(uapiSuiteLines(conf)); err != nil {
 			t.Fatalf("replaying the dump: %v", err)
 		}
 		if got := restored.deviceIdentifier(); !bytes.Equal(got, id) {
@@ -573,9 +583,10 @@ func TestIdentifierGrammarIsEnforcedAtBothSetters(t *testing.T) {
 		if err != nil {
 			t.Fatalf("IpcGet: %v", err)
 		}
+		// The dump itself, for the reason the subtest above gives.
 		restored := randDevice(t)
 		defer restored.Close()
-		if err := restored.IpcSet(uapiSuiteLines(conf) + "identifier=an.orchestrator chose this v2\n"); err != nil {
+		if err := restored.IpcSet(uapiSuiteLines(conf)); err != nil {
 			t.Fatalf("replaying: %v", err)
 		}
 		if got := restored.deviceIdentifier(); string(got) != "an.orchestrator chose this v2" {

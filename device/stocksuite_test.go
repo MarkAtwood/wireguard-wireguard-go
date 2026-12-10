@@ -448,4 +448,32 @@ func TestAFrozenPinDoesNotDumpAnIdentifierItRefuses(t *testing.T) {
 	if !strings.Contains(conf2, "peer_identifier=bar") {
 		t.Errorf("a peer on a non-frozen suite stopped reporting its identifier:\n%s", conf2)
 	}
+
+	/* And that emitted line re-applies. uapiSuiteLines used to be a five-key
+	 * whitelist that dropped peer_identifier, so nothing in the tree ever
+	 * fed a DUMPED peer_identifier back through IpcSet: the key was only
+	 * ever set from a hand-built peerLine and only ever read back with a
+	 * string match. Re-emit it under any other spelling or on a continuation
+	 * line and the match still passed while the replay silently discarded it
+	 * -- the device dumping a configuration its own IpcSet refuses, which is
+	 * the jd8h.6 and mxp3.14 failure mode (WOLFGUARD-AGILITY-ru33.60). */
+	replay := uapiSuiteLines(conf2)
+	if !strings.Contains(replay, "peer_identifier=bar") {
+		t.Fatalf("the replay carries no peer_identifier line, so this proves nothing:\n%s", replay)
+	}
+	restored2, _, _ := stockDevice(t)
+	defer restored2.Close()
+	if _, err := restored2.AcceptSuite([]byte(":X25519:HKDF-SHA-256:AEAD_AES_256_GCM")); err != nil {
+		t.Fatalf("accepting the dynamic suite on the second replay device: %v", err)
+	}
+	if err := restored2.IpcSet(replay); err != nil {
+		t.Fatalf("the dumped peer_identifier does not re-apply: %v", err)
+	}
+	restoredPeer := restored2.LookupPeer(pub2)
+	if restoredPeer == nil {
+		t.Fatal("the replay did not restore the second peer")
+	}
+	if got := restoredPeer.identifierFor(); string(got) != "bar" {
+		t.Errorf("the restored peer's identifier is %q, want \"bar\"", got)
+	}
 }
