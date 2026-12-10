@@ -774,10 +774,22 @@ func (device *Device) acceptsResponseSize(n int) bool {
 // replies of the same size. The suite comes from the peer the reply names, so
 // all this has to do is keep a datagram of the wrong length out of the queue.
 //
-// It scans rather than indexing a map. The accept set holds at most one suite
-// per message length and this runs only for cookie-reply datagrams, so an
-// index would be state to keep in step with accept and UnacceptSuite for no
-// measurable gain.
+// It scans rather than indexing a map. The accept set is small, this runs only
+// for cookie-reply datagrams, and a reply's length does not select a suite
+// anyway, so an index would be state to keep in step with accept and
+// UnacceptSuite for no measurable gain.
+//
+// It is NOT because the accept set holds one suite per length. It does not:
+// accept refuses only nameless-versus-nameless and named-versus-nameless
+// length collisions, because suiteForInitiation tells two named suites apart by
+// the name on the wire. That is exactly why initiationSizes and responseSizes
+// are map[int]int rather than sets and why release decrements before deleting.
+// The comment here used to claim the uniqueness, which is a licence to
+// "simplify" those counting maps into sets -- an edit that compiles, passes
+// every test that accepts one suite per length, and then makes UnacceptSuite
+// delete a length two named suites share, so the pre-authentication gate
+// starts dropping every initiation of the suite still accepted
+// (WOLFGUARD-AGILITY-ru33.47).
 func (device *Device) acceptsCookieReplySize(n int) bool {
 	device.suites.RLock()
 	defer device.suites.RUnlock()
