@@ -509,12 +509,17 @@ func TestCookieStateIsClearedOnASuiteChange(t *testing.T) {
 		// The reset is for a CHANGE. Discarding a valid cookie on every
 		// re-apply of the same configuration would cost a round trip under
 		// load for no reason.
-		if err := peer.SetSuite(second); err != nil {
-			t.Fatalf("accepting: %v", err)
-		}
-		if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+		/* Re-accept first: the previous subtest ran ReplaceSuites, which
+		 * emptied the accept set, and SetSuite now refuses a suite the device
+		 * does not accept. */
+		again, err := device.AcceptSuite([]byte(sha384SuiteName))
+		if err != nil {
 			t.Fatalf("re-accepting: %v", err)
 		}
+		if err := peer.SetSuite(again); err != nil {
+			t.Fatalf("pinning the re-accepted suite: %v", err)
+		}
+		second = again
 		plant()
 		if err := peer.SetSuite(second); err != nil {
 			t.Fatalf("SetSuite with the same suite: %v", err)

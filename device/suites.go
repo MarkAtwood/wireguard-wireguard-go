@@ -909,6 +909,32 @@ func (peer *Peer) SetSuite(s *suite.Suite) error {
 		return fmt.Errorf("peer %v cannot use suite %q: %w", peer, s.Name(), err)
 	}
 
+	/* Accept-set membership, checked HERE rather than only at the UAPI call
+	 * site.
+	 *
+	 * UnacceptSuite refuses to remove a suite a peer is pinned to, and
+	 * ReplaceSuites and SetPrivateKey unpin rather than leave a dangling pin,
+	 * all three for the same reason: a peer pinned to a suite the device does
+	 * not accept goes on initiating in it while the device can no longer route
+	 * the response, so every handshake fails with nothing in the configuration
+	 * to say why. Peer and SetSuite are both exported, so leaving the check at
+	 * the one call site left a programmatic caller able to create exactly that
+	 * state, and a test in this tree did it by accident.
+	 *
+	 * LAST of the gates deliberately. The identity-exchange refusal above is
+	 * the more specific answer and a test exists to reach it with a suite
+	 * resolved directly, so this must not short-circuit it.
+	 *
+	 * Taken and released rather than held across the pin, because
+	 * device.suites and peer.suiteMu are never held simultaneously anywhere in
+	 * this package and nesting them here would invent an ordering no other
+	 * site observes. The residual window against a concurrent UnacceptSuite is
+	 * mxp3.18, a separate decision; IpcSetOperation serialises the UAPI paths,
+	 * so reaching it needs two programmatic callers. */
+	if _, ok := device.acceptedSuite(string(s.Name())); !ok {
+		return fmt.Errorf("peer %v: %q: %w", peer, s.Name(), errSuiteNotAccepted)
+	}
+
 	peer.suiteMu.Lock()
 	changed := peer.suite != s
 	peer.suite = s

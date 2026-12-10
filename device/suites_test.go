@@ -158,10 +158,10 @@ func TestSetSuitePinsAPeer(t *testing.T) {
 		t.Fatalf("initSuites: %v", err)
 	}
 
-	sha384, err := device.suites.registry.Accept(
-		[]byte(":P-256:HKDF-SHA-384:AEAD_AES_256_GCM"),
-		[]byte(LegacyIdentifier),
-	)
+	/* Through AcceptSuite, which also puts it in the accept set. Resolving
+	 * straight off the registry left the suite pinnable but unaccepted, which
+	 * SetSuite now refuses -- this test was relying on that hole. */
+	sha384, err := device.AcceptSuite([]byte(":P-256:HKDF-SHA-384:AEAD_AES_256_GCM"))
 	if err != nil {
 		t.Fatalf("accepting a second suite: %v", err)
 	}
@@ -804,5 +804,63 @@ func TestResponseResolutionChecksTheResolvedSuitesLength(t *testing.T) {
 	binary.LittleEndian.PutUint32(wellFormed[8:12], index)
 	if _, _, ok := device.suiteForResponsePacket(wellFormed); !ok {
 		t.Error("a response of the resolved suite's own length was refused")
+	}
+}
+
+// TestSetSuiteRefusesAnUnacceptedSuite covers the invariant three other
+// functions already protect.
+//
+// UnacceptSuite refuses to remove a suite a peer is pinned to, and
+// ReplaceSuites and SetPrivateKey unpin rather than leave a dangling pin, all
+// three because a peer pinned to a suite the device does not accept goes on
+// initiating in it while the device can no longer route the response, so every
+// handshake fails with nothing in the configuration to say why. SetSuite is
+// exported and did not check, so a programmatic caller could create exactly
+// that state; two tests in this tree did it by accident.
+func TestSetSuiteRefusesAnUnacceptedSuite(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	peerSK, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a peer identity: %v", err)
+	}
+	peer, err := device.NewPeer(peerSK.publicKeyOrFatal(t))
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+
+	// Resolved but never accepted: usable by this identity, so it passes every
+	// other gate in SetSuite and only membership can refuse it.
+	unaccepted, err := device.suites.registry.Accept(
+		[]byte(sha384SuiteName), []byte(LegacyIdentifier))
+	if err != nil {
+		t.Fatalf("resolving a suite off the registry: %v", err)
+	}
+	if _, ok := device.acceptedSuite(sha384SuiteName); ok {
+		t.Fatal("the suite is already accepted, so this proves nothing")
+	}
+
+	if err := peer.SetSuite(unaccepted); !errors.Is(err, errSuiteNotAccepted) {
+		t.Fatalf("SetSuite error = %v, want errSuiteNotAccepted", err)
+	}
+	if s, _ := peer.suiteFor(); s == unaccepted {
+		t.Error("the peer was pinned to a suite the device does not accept")
+	}
+
+	// Accepting it makes the same pin legal, so the refusal is about
+	// membership and not about the suite.
+	accepted, err := device.AcceptSuite([]byte(sha384SuiteName))
+	if err != nil {
+		t.Fatalf("AcceptSuite: %v", err)
+	}
+	if err := peer.SetSuite(accepted); err != nil {
+		t.Fatalf("SetSuite refused an accepted suite: %v", err)
+	}
+
+	// And UnacceptSuite still refuses to remove it while the pin stands,
+	// which is the invariant this check exists to keep whole.
+	if err := device.UnacceptSuite(sha384SuiteName); !errors.Is(err, errSuiteInForce) {
+		t.Errorf("UnacceptSuite error = %v, want errSuiteInForce", err)
 	}
 }
