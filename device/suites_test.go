@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
@@ -862,5 +863,64 @@ func TestSetSuiteRefusesAnUnacceptedSuite(t *testing.T) {
 	// which is the invariant this check exists to keep whole.
 	if err := device.UnacceptSuite(sha384SuiteName); !errors.Is(err, errSuiteInForce) {
 		t.Errorf("UnacceptSuite error = %v, want errSuiteInForce", err)
+	}
+}
+
+// TestUnacceptSuiteAgainstConcurrentSetSuite covers the gap between
+// UnacceptSuite's pinned-peer scan and its delete.
+//
+// The refusal exists so that no peer is left pinned to a suite the device no
+// longer accepts, which would have it go on initiating in that suite while the
+// device could not route the response. Nothing the function held excluded a
+// concurrent SetSuite -- device.peers.RLock does not, because SetSuite never
+// touches device.peers -- so a pin landing between the scan and the delete
+// produced exactly that state.
+//
+// -race alone does not find this: both sides lock correctly, and what was
+// missing is exclusion across a pair of steps. So the assertion is on the end
+// state, run many times to give the interleaving a chance.
+func TestUnacceptSuiteAgainstConcurrentSetSuite(t *testing.T) {
+	for round := 0; round < 200; round++ {
+		device := randDevice(t)
+
+		second, err := device.AcceptSuite([]byte(sha384SuiteName))
+		if err != nil {
+			device.Close()
+			t.Fatalf("accepting a second suite: %v", err)
+		}
+		peerSK, err := newPrivateKey(testKEX())
+		if err != nil {
+			device.Close()
+			t.Fatalf("generating a peer identity: %v", err)
+		}
+		peer, err := device.NewPeer(peerSK.publicKeyOrFatal(t))
+		if err != nil {
+			device.Close()
+			t.Fatalf("NewPeer: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = peer.SetSuite(second)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = device.UnacceptSuite(sha384SuiteName)
+		}()
+		wg.Wait()
+
+		// Whichever order they ran in, the device must not be left pinned to
+		// a suite it does not accept.
+		pinned, _ := peer.suiteFor()
+		if pinned != nil {
+			if _, ok := device.acceptedSuite(string(pinned.Name())); !ok {
+				device.Close()
+				t.Fatalf("round %d: peer is pinned to %q, which the device does not accept",
+					round, pinned.Name())
+			}
+		}
+		device.Close()
 	}
 }

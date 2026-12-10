@@ -389,6 +389,27 @@ func (device *Device) resolveSuite(name, identifier []byte) (*suite.Suite, error
 // it, and leaving the entry makes accepting the suite again a re-derivation
 // rather than a re-resolution.
 func (device *Device) UnacceptSuite(name string) error {
+	/* The identity lock for WRITING, outermost, and it is what makes the
+	 * pinned-peer refusal below mean anything.
+	 *
+	 * The scan and the delete are two steps, and nothing this function used to
+	 * hold excluded a concurrent Peer.SetSuite: device.peers.RLock does not,
+	 * because SetSuite never touches device.peers. So a SetSuite landing
+	 * between them left a peer pinned to a suite that is no longer accepted --
+	 * exactly the state this refusal exists to prevent, and one nothing
+	 * detects afterwards.
+	 *
+	 * A READ lock would not fix it. SetSuite takes staticIdentity.RLock, and
+	 * two readers do not exclude one another; the mechanism that works is the
+	 * one SetPrivateKey uses, which holds this for writing and thereby blocks
+	 * SetSuite at its first acquisition. That is why SetPrivateKey's own
+	 * three-phase judge/unpin/delete is safe and this was not.
+	 *
+	 * Outermost keeps the documented order: identity, then peers, then
+	 * suites. Nothing reached from here re-enters the identity lock. */
+	device.staticIdentity.Lock()
+	defer device.staticIdentity.Unlock()
+
 	/* Peers before suites, which is the order SetPrivateKey takes them in. */
 	device.peers.RLock()
 	defer device.peers.RUnlock()
