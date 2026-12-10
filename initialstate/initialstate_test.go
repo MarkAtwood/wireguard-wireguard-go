@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/blake2s"
@@ -226,23 +227,74 @@ func (f *failingHash) Err() error                  { return errFailingPrimitive 
 
 var errFailingPrimitive = errors.New("the primitive is not compiled in")
 
+// failingOnSecond returns a constructor whose SECOND instance reports a failed
+// primitive, the first being a sound SHA-256.
+//
+// Derive checks hashErr after each of the two digests it takes, over a fresh
+// hash each time, and a constructor that fails EVERY instance can only ever
+// reach the first check. So the second had no test that could witness it:
+// deleting it left the suite green, while a backend whose second instance
+// failed -- the asymmetric NOT_COMPILED_IN case the derivation's own comment
+// contemplates -- would hand back a State with a valid ChainKey and an
+// all-zero Hash, that Hash being the opening transcript hash which binds the
+// ephemeral, the static and the timestamp.
+//
+// The sound instance is the same type as the failing one, so the only
+// difference between the two is the error it reports.
+func failingOnSecond() func() hash.Hash {
+	built, discarded := 0, 0
+	return func() hash.Hash {
+		built++
+		h := countingHash{Hash: sha256.New(), closes: &discarded}
+		if built == 2 {
+			h.err = errFailingPrimitive
+		}
+		return h
+	}
+}
+
 // TestDeriveRefusesAFailedHash is the regression guard for a suite being
 // accepted with an all-zero ChainKey. Before the fix Derive ignored both the
 // write errors and the unreportable Sum failure, so the state was built from
 // zeros and nothing logged it.
+//
+// Both checks are driven, and each case asserts WHICH stage reported the
+// failure -- without that, the second case would pass on the first check
+// firing and prove nothing about the one it is there for.
 func TestDeriveRefusesAFailedHash(t *testing.T) {
-	newFailing := func() hash.Hash { return &failingHash{size: 48} }
-
-	st, err := Derive(newFailing, []byte("Noise_IKpsk2_TEST"), []byte("identifier"))
-	if err == nil {
-		t.Fatalf("Derive accepted a failed hash and returned ChainKey %x, Hash %x",
-			st.ChainKey, st.Hash)
-	}
-	if !errors.Is(err, errFailingPrimitive) {
-		t.Fatalf("error %v does not wrap the backend failure", err)
-	}
-	if st.ChainKey != nil || st.Hash != nil {
-		t.Fatalf("Derive returned state alongside an error: %+v", st)
+	for _, tc := range []struct {
+		name    string
+		newHash func() hash.Hash
+		stage   string
+	}{
+		{
+			name:    "every instance fails, so the chain-key check fires",
+			newHash: func() hash.Hash { return &failingHash{size: 48} },
+			stage:   "chain key",
+		},
+		{
+			name:    "only the second fails, so the opening-hash check fires",
+			newHash: failingOnSecond(),
+			stage:   "opening hash",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := Derive(tc.newHash, []byte("Noise_IKpsk2_TEST"), []byte("identifier"))
+			if err == nil {
+				t.Fatalf("Derive accepted a failed hash and returned ChainKey %x, Hash %x",
+					st.ChainKey, st.Hash)
+			}
+			if !errors.Is(err, errFailingPrimitive) {
+				t.Fatalf("error %v does not wrap the backend failure", err)
+			}
+			if st.ChainKey != nil || st.Hash != nil {
+				t.Fatalf("Derive returned state alongside an error: %+v", st)
+			}
+			if !strings.Contains(err.Error(), tc.stage) {
+				t.Fatalf("error %q does not name the %s stage, so a different check fired",
+					err, tc.stage)
+			}
+		})
 	}
 }
 
