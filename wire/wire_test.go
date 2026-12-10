@@ -9,12 +9,12 @@ import (
 	"errors"
 	"hash"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/suitestd"
-	"os/exec"
 )
 
 func init() { suitestd.Register() }
