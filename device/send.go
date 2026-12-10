@@ -513,18 +513,25 @@ func (device *Device) RoutineEncryption(id int) {
 			counted := nonce[:aead.NonceSize()]
 			binary.LittleEndian.PutUint64(counted[TransportNonceCounterOffset:], elem.nonce)
 
-			/* elem.packet[:0] as the destination is the documented way to
-			 * encrypt in place: the packet sits at elem.buffer's content
-			 * offset with the rest of the buffer spare, so the ciphertext and
-			 * tag land where the plaintext was.
+			/* The content offset of elem.buffer as the destination is the
+			 * documented way to encrypt in place: the packet sits there with
+			 * the rest of the buffer spare, so the ciphertext and tag land
+			 * where the plaintext was.
+			 *
+			 * It is written as elem.buffer's offset rather than
+			 * elem.packet[:0] because the two are not the same slice for a
+			 * keepalive, whose packet is nil. The offset is the one dst that
+			 * is right for both, and for a data packet it IS elem.packet[:0]
+			 * -- the same array, the same start -- which is the only
+			 * aliasing cipher.AEAD permits.
 			 *
 			 * A backend has to honour that to make it true. cipher.AEAD only
 			 * permits the aliasing; it does not require the implementation to
 			 * exploit it, and suitewolf went through a scratch buffer until
 			 * jd8h.7. Measure before trusting this comment on a new backend. */
-			elem.packet = aead.Seal(elem.packet[:0], counted, elem.packet, nil)
+			sealed := aead.Seal(elem.buffer[MessageTransportHeaderSize:MessageTransportHeaderSize], counted, elem.packet, nil)
 
-			elem.packet = append(header[:], elem.packet[:]...)
+			elem.packet = frameSealed(elem.buffer, sealed)
 		}
 		elemsContainer.Unlock()
 	}
@@ -594,4 +601,36 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 
 		peer.keepKeyFreshSending()
 	}
+}
+
+// frameSealed returns the datagram: the transport header followed by the
+// ciphertext, as one slice of buffer.
+//
+// The ciphertext is normally already there. RoutineEncryption seals with
+// buffer's content offset as the destination, which is the aliasing
+// cipher.AEAD permits, so all this has to do is widen the bounds to take in
+// the header.
+//
+// It used to be append(header, sealed...). For a data packet that is a
+// full-packet memmove with source and destination the same bytes: ~11 ns and
+// 1436 bytes of memory traffic per MTU-sized datagram, about 2% of the Seal,
+// for a copy that provably changes nothing (WOLFGUARD-AGILITY-ru33.1).
+//
+// The aliasing is checked rather than assumed. cipher.AEAD permits a backend
+// to encrypt in place; it does not require it, and suitewolf went through a
+// scratch buffer until jd8h.7. A backend that returns a fresh slice must
+// still be copied into place, or the header-inclusive slice would carry
+// whatever the buffer pool last left in those bytes out onto the wire.
+func frameSealed(buffer *[MaxMessageSize]byte, sealed []byte) []byte {
+	if len(sealed) > MaxMessageSize-MessageTransportHeaderSize {
+		// Unreachable: the AEAD's output is bounded by the padded packet plus
+		// a tag, both of which the queue sized against this buffer. Refusing
+		// to slice past the array beats a panic in a data-path worker if a
+		// future backend's Overhead and Seal ever disagree.
+		sealed = sealed[:MaxMessageSize-MessageTransportHeaderSize]
+	}
+	if len(sealed) > 0 && &sealed[0] == &buffer[MessageTransportHeaderSize] {
+		return buffer[:MessageTransportHeaderSize+len(sealed)]
+	}
+	return append(buffer[:MessageTransportHeaderSize], sealed...)
 }
