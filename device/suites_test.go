@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 	"golang.zx2c4.com/wireguard/suite"
@@ -885,6 +886,20 @@ func TestSetSuiteRefusesAnUnacceptedSuite(t *testing.T) {
 // -race alone does not find this: both sides lock correctly, and what was
 // missing is exclusion across a pair of steps. So the assertion is on the end
 // state, run many times to give the interleaving a chance.
+//
+// Measured, the interleaving is rare: SetSuite does two P-256 operations
+// before its accept-set membership check while UnacceptSuite is a map delete,
+// so UnacceptSuite wins about 199 rounds in 200. That is why this test is
+// paired with TestUnacceptSuiteExcludesSetSuite below, which pins the
+// mechanism deterministically rather than hoping for the window.
+//
+// Two things here used to make it unable to fail at all
+// (WOLFGUARD-AGILITY-ru33.75). It read peer.suiteFor(), which falls back to
+// the device's local suite when there is no pin -- so the variable named
+// "pinned" was non-nil in 200 of 200 rounds and the check asserted that the
+// DEVICE suite is accepted, an invariant UnacceptSuite keeps by a different
+// refusal. And it discarded both errors, which hid the fact that the window
+// was essentially never reached.
 func TestUnacceptSuiteAgainstConcurrentSetSuite(t *testing.T) {
 	for round := 0; round < 200; round++ {
 		device := randDevice(t)
@@ -905,21 +920,44 @@ func TestUnacceptSuiteAgainstConcurrentSetSuite(t *testing.T) {
 			t.Fatalf("NewPeer: %v", err)
 		}
 
-		var wg sync.WaitGroup
+		var (
+			wg          sync.WaitGroup
+			setErr      error
+			unacceptErr error
+		)
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = peer.SetSuite(second)
+			setErr = peer.SetSuite(second)
 		}()
 		go func() {
 			defer wg.Done()
-			_ = device.UnacceptSuite(sha384SuiteName)
+			unacceptErr = device.UnacceptSuite(sha384SuiteName)
 		}()
 		wg.Wait()
 
-		// Whichever order they ran in, the device must not be left pinned to
-		// a suite it does not accept.
-		pinned, _ := peer.suiteFor()
+		/* Exactly one of them may have succeeded. If both did, the pin
+		 * landed between the scan and the delete, which is the defect. */
+		if setErr == nil && unacceptErr == nil {
+			device.Close()
+			t.Fatalf("round %d: SetSuite and UnacceptSuite both succeeded, so the pin landed inside the window",
+				round)
+		}
+		if setErr != nil && !errors.Is(setErr, errSuiteNotAccepted) {
+			device.Close()
+			t.Fatalf("round %d: SetSuite failed with %v, want errSuiteNotAccepted or success", round, setErr)
+		}
+		if unacceptErr != nil && !errors.Is(unacceptErr, errSuiteInForce) {
+			device.Close()
+			t.Fatalf("round %d: UnacceptSuite failed with %v, want errSuiteInForce or success", round, unacceptErr)
+		}
+
+		/* peer.suite, read the way UnacceptSuite's own scan reads it, NOT
+		 * suiteFor(): that falls back to the device suite when there is no
+		 * pin, which is not the quantity this invariant is about. */
+		peer.suiteMu.RLock()
+		pinned := peer.suite
+		peer.suiteMu.RUnlock()
 		if pinned != nil {
 			if _, ok := device.acceptedSuite(string(pinned.Name())); !ok {
 				device.Close()
@@ -928,5 +966,51 @@ func TestUnacceptSuiteAgainstConcurrentSetSuite(t *testing.T) {
 			}
 		}
 		device.Close()
+	}
+}
+
+// TestUnacceptSuiteExcludesSetSuite pins the mechanism the mxp3.18 fix
+// installed, deterministically.
+//
+// The fix was to hold staticIdentity for WRITING across UnacceptSuite's scan
+// and delete. A read lock does not work: SetSuite takes staticIdentity.RLock,
+// and two readers do not exclude one another. So the property to check is not
+// an interleaving -- which is rare enough that the stress test above reaches it
+// roughly once in 200 rounds -- but that UnacceptSuite is a writer.
+//
+// Holding the identity for reading, as SetSuite does, must block it. If
+// UnacceptSuite were weakened back to RLock it would complete straight away,
+// and the only shared lock left between the two would be device.peers, which
+// SetSuite never touches (WOLFGUARD-AGILITY-ru33.75).
+func TestUnacceptSuiteExcludesSetSuite(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+		t.Fatalf("accepting a second suite: %v", err)
+	}
+
+	// A reader, which is what SetSuite holds while it does its two P-256
+	// operations and then checks the accept set.
+	device.staticIdentity.RLock()
+
+	done := make(chan error, 1)
+	go func() { done <- device.UnacceptSuite(sha384SuiteName) }()
+
+	select {
+	case err := <-done:
+		device.staticIdentity.RUnlock()
+		t.Fatalf("UnacceptSuite completed (%v) while the identity was held for reading, so it does not exclude a concurrent SetSuite",
+			err)
+	case <-time.After(100 * time.Millisecond):
+		// Blocked, which is the whole point.
+	}
+
+	device.staticIdentity.RUnlock()
+	if err := <-done; err != nil {
+		t.Fatalf("UnacceptSuite failed once the identity was free: %v", err)
+	}
+	if _, ok := device.acceptedSuite(sha384SuiteName); ok {
+		t.Error("UnacceptSuite returned nil but the suite is still accepted")
 	}
 }
