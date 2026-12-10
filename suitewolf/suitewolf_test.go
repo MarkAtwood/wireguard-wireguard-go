@@ -786,11 +786,22 @@ func TestAESGCMInPlace(t *testing.T) {
 		t.Fatalf("cipher.NewGCMWithNonceSize: %v", err)
 	}
 
-	// Lengths that straddle the 16-byte block: empty, partial, exact, and a
-	// full transport payload. The in-place path differs from the copying one
-	// only in where bytes land, so a partial final block is the interesting
-	// case.
-	for _, n := range []int{0, 1, 15, 16, 17, 1424} {
+	/* Lengths that straddle the 16-byte block AND the 128-byte dispatch
+	 * boundary, because the tail store is where in-place decrypt can go wrong
+	 * and the two sides of that boundary are different code.
+	 *
+	 * wolfSSL resolves AES-GCM by size on this build -- the vector path at
+	 * 128 bytes and up, a narrower one below -- so a partial final block has
+	 * to be tested on BOTH sides. The small odd lengths (1, 15, 17) only
+	 * exercise the narrow path; 129, 143, 1423 and 1425 are the ones that
+	 * reach the vector path with a tail. 1424 alone is a multiple of 16 and
+	 * so proves nothing about tail handling at size.
+	 *
+	 * This matters because in-place decrypt depends on every tail store being
+	 * byte-exact: a store that rounded up would overwrite the tag, and a
+	 * masked one would corrupt the bytes after the payload. Nothing else in
+	 * the tree would catch it. */
+	for _, n := range []int{0, 1, 15, 16, 17, 127, 128, 129, 143, 1423, 1424, 1425} {
 		t.Run(fmt.Sprintf("payload_%d", n), func(t *testing.T) {
 			plain := make([]byte, n)
 			for i := range plain {

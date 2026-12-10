@@ -604,7 +604,10 @@ func TestChaChaPolyInPlace(t *testing.T) {
 	// Zero is the case that matters most: the handshake response carries an
 	// empty encrypted field and every keepalive is an empty packet, and those
 	// route through the incremental path rather than the one-shot.
-	for _, n := range []int{0, 1, 15, 16, 63, 64, 1424} {
+	/* Straddling the 64-byte ChaCha block and large partial tails, for the
+	 * same reason as the AES test: in-place decrypt depends on the tail store
+	 * being byte-exact, and 1424 alone is a block multiple. */
+	for _, n := range []int{0, 1, 15, 16, 63, 64, 65, 127, 129, 1423, 1424, 1425} {
 		t.Run(fmt.Sprintf("payload_%d", n), func(t *testing.T) {
 			plain := make([]byte, n)
 			for i := range plain {
