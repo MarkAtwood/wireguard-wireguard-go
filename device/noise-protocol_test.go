@@ -123,3 +123,114 @@ func TestBeginSymmetricSessionChecksBothAEADs(t *testing.T) {
 		}
 	})
 }
+
+// TestConsumeInitiationNamesItsRefusalsAndReleasesTheLock covers the two
+// consequences of twenty unnamed exits.
+//
+// The reason is now returned rather than discarded, and classified: a refusal
+// the packet caused wraps errRejected and is logged at Verbosef, because it is
+// reachable by anyone who can send a datagram; anything else is a build or
+// configuration defect and is logged at Errorf, because a device whose newly
+// registered suite is broken used to drop every initiation from every peer
+// with no log output at all.
+//
+// The lock half matters more. The read-lock window held six hand-placed
+// RUnlocks and the function returned nil on every path, so a seventh early
+// return would have deadlocked the device at the write lock below it. The
+// window is now a closure with a deferred release, and these cases assert the
+// lock is actually free afterwards.
+func TestConsumeInitiationNamesItsRefusalsAndReleasesTheLock(t *testing.T) {
+	/* From the accept set, not from suite.Resolve. Resolve does not derive
+	 * the initial state -- the registry does that when a suite is accepted --
+	 * so a Resolve'd suite has an empty ChainKey and the first mixKey fails
+	 * as a DEFECT before any wire value is examined. Which is the correct
+	 * classification, and not what these cases are about. */
+	probe := randDevice(t)
+	s, ok := probe.acceptedSuite(LegacyHandshakeName)
+	if !ok {
+		t.Fatal("a fresh device does not accept the deployed suite")
+	}
+	probe.Close()
+
+	t.Run("a nil suite is a defect, not a rejection", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+		_, err := device.consumeMessageInitiation(nil, &MessageInitiation{Type: MessageInitiationType})
+		if err == nil {
+			t.Fatal("a nil suite was accepted")
+		}
+		if errors.Is(err, errRejected) {
+			t.Error("a nil suite is our defect and must not be classed as a packet refusal")
+		}
+	})
+
+	t.Run("a wrong message type is a rejection", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+		_, err := device.consumeMessageInitiation(s, &MessageInitiation{Type: MessageResponseType})
+		if !errors.Is(err, errRejected) {
+			t.Fatalf("error = %v, want one wrapping errRejected", err)
+		}
+	})
+
+	t.Run("garbage from the wire is a rejection and names itself", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+		msg := &MessageInitiation{
+			Type:      MessageInitiationType,
+			Ephemeral: []byte{1, 2, 3}, // not a P-256 point
+			Static:    make([]byte, 80),
+			Timestamp: make([]byte, 28),
+		}
+		_, err := device.consumeMessageInitiation(s, msg)
+		if !errors.Is(err, errRejected) {
+			t.Fatalf("error = %v, want one wrapping errRejected", err)
+		}
+		if err.Error() == "" {
+			t.Error("the refusal has no reason")
+		}
+	})
+
+	// The deadlock guard: an error raised INSIDE the read-lock window must
+	// still leave the lock free, or the next handshake blocks forever holding
+	// nothing a watchdog would notice.
+	t.Run("an error inside the lock window still releases it", func(t *testing.T) {
+		initiator := randDevice(t)
+		responder := randDevice(t)
+		defer initiator.Close()
+		defer responder.Close()
+
+		peerOfInitiator, err := initiator.NewPeer(responder.staticIdentity.privateKey.publicKeyOrFatal(t))
+		if err != nil {
+			t.Fatalf("NewPeer: %v", err)
+		}
+		peerOfResponder, err := responder.NewPeer(initiator.staticIdentity.privateKey.publicKeyOrFatal(t))
+		if err != nil {
+			t.Fatalf("NewPeer: %v", err)
+		}
+		peerOfInitiator.Start()
+		peerOfResponder.Start()
+
+		initiation, err := initiator.CreateMessageInitiation(peerOfInitiator)
+		if err != nil {
+			t.Fatalf("CreateMessageInitiation: %v", err)
+		}
+
+		// Clear the responder's precomputed secret, which is the first check
+		// inside the window.
+		peerOfResponder.handshake.mutex.Lock()
+		peerOfResponder.handshake.precomputedStaticStatic = nil
+		peerOfResponder.handshake.mutex.Unlock()
+
+		sendSuite, _ := peerOfInitiator.handshake.suiteInForce()
+		if _, err := responder.consumeMessageInitiation(sendSuite, initiation); err == nil {
+			t.Fatal("an initiation was accepted with no precomputed secret")
+		}
+
+		// If the window leaked its read lock, this never returns.
+		if !peerOfResponder.handshake.mutex.TryLock() {
+			t.Fatal("the handshake lock was still held after an error inside the read-lock window")
+		}
+		peerOfResponder.handshake.mutex.Unlock()
+	})
+}

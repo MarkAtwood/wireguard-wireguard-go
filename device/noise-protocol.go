@@ -391,9 +391,57 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 // pinned to for initiating. A peer part-way through a migration may still
 // initiate with the old suite, and the response has to answer in the suite the
 // initiation was sent in.
+// ConsumeMessageInitiation validates an inbound initiation and, if it
+// authenticates, returns the peer it came from.
+//
+// The signature is upstream's, returning only *Peer, so the reason for a
+// refusal is reported here rather than to the caller. It is logged ONCE and at
+// a level that depends on whose fault it is:
+//
+//   - A refusal driven by the packet -- a field of the wrong length, an AEAD
+//     that does not authenticate, a replay, a flood -- is Verbosef. Those are
+//     reachable by anyone who can send a datagram, so logging them at Errorf
+//     would hand an unauthenticated sender a log it can pace, which is the
+//     defect jd8h.9 was about.
+//   - Anything else is OUR defect: a KDF that failed, an AEAD whose key length
+//     disagrees with its suite's layout, a suite wire.LayoutFor refuses. Those
+//     are Errorf, because previously a device whose newly registered suite was
+//     misconfigured dropped every initiation from every peer with no log
+//     output at all, and an operator had nothing to grep for.
+//
+// errRejected marks a refusal the PACKET caused: a field of the wrong length,
+// an AEAD that does not authenticate, an unknown peer, a replay, a flood.
+//
+// It separates "this datagram is not for us, or is forged" from "this build or
+// configuration is broken". The first is reachable by anyone who can send a
+// packet and so must not reach a log level that is on by default; the second
+// is ours and must.
+var errRejected = errors.New("initiation rejected")
+
 func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageInitiation) *Peer {
-	if s == nil || msg.Type != MessageInitiationType {
-		return nil
+	peer, err := device.consumeMessageInitiation(s, msg)
+	switch {
+	case err == nil:
+		return peer
+	case errors.Is(err, errRejected):
+		device.log.Verbosef("ConsumeMessageInitiation: %v", err)
+	default:
+		device.log.Errorf("ConsumeMessageInitiation: %v", err)
+	}
+	return nil
+}
+
+// consumeMessageInitiation is ConsumeMessageInitiation with the error kept.
+//
+// Every exit names its reason. Before this they were twenty bare "return nil"
+// statements, so a configuration defect was indistinguishable from a forged
+// packet and neither was reported.
+func (device *Device) consumeMessageInitiation(s *suite.Suite, msg *MessageInitiation) (*Peer, error) {
+	if s == nil {
+		return nil, errNoSuite
+	}
+	if msg.Type != MessageInitiationType {
+		return nil, fmt.Errorf("message type is %d, want %d: %w", msg.Type, MessageInitiationType, errRejected)
 	}
 
 	device.staticIdentity.RLock()
@@ -412,47 +460,54 @@ func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	}()
 
 	if err := mixHash(s.NewHash, hash, hash, device.staticIdentity.publicKey.Bytes()); err != nil {
-		return nil
+		return nil, fmt.Errorf("mixing this device's static key into the transcript: %w", err)
 	}
 	if err := mixHash(s.NewHash, hash, hash, msg.Ephemeral); err != nil {
-		return nil
+		return nil, fmt.Errorf("mixing the sender's ephemeral into the transcript: %w", err)
 	}
 	if err := mixKey(s.NewHMAC, chainKey, chainKey, msg.Ephemeral); err != nil {
-		return nil
+		return nil, fmt.Errorf("mixing the sender's ephemeral into the chain key: %w", err)
 	}
 
 	// decrypt static key
 	var peerPK NoisePublicKey
 	var msgEphemeralKey NoisePublicKey
 	if err := msgEphemeralKey.SetBytes(msg.Ephemeral); err != nil {
-		return nil
+		/* Straight off the wire, so a refusal here is ordinary garbage. */
+		return nil, fmt.Errorf("the sender's ephemeral is unusable: %w: %w", err, errRejected)
 	}
 	ss, err := device.staticIdentity.privateKey.sharedSecret(s.KEX, msgEphemeralKey)
 	if err != nil {
-		return nil
+		/* Also the sender's point, and the key exchange validates it. */
+		return nil, fmt.Errorf("static-ephemeral exchange with the sender's point: %w: %w", err, errRejected)
 	}
 	defer setZero(ss)
 	if err := KDF2(s.NewHMAC, chainKey, key, chainKey, ss); err != nil {
-		return nil
+		return nil, fmt.Errorf("deriving the static key's decryption key: %w", err)
 	}
 	/* The decrypted static key's length comes from the plaintext the sender
 	 * encrypted, so it is whatever the AEAD returns rather than a constant. */
 	peerPKBuf, err := aeadOpen(s, key, msg.Static, hash)
 	if err != nil {
-		return nil
+		/* The first authentication in the handshake: a forged or
+		 * mis-addressed packet ends here, and tells the sender nothing. */
+		return nil, fmt.Errorf("the encrypted static key does not authenticate: %w: %w", err, errRejected)
 	}
 	if err := peerPK.SetBytes(peerPKBuf); err != nil {
-		return nil
+		return nil, fmt.Errorf("the decrypted static key is unusable: %w: %w", err, errRejected)
 	}
 	if err := mixHash(s.NewHash, hash, hash, msg.Static); err != nil {
-		return nil
+		return nil, fmt.Errorf("mixing the encrypted static key into the transcript: %w", err)
 	}
 
 	// lookup peer
 
 	peer := device.LookupPeer(peerPK)
-	if peer == nil || !peer.isRunning.Load() {
-		return nil
+	if peer == nil {
+		return nil, fmt.Errorf("no configured peer has that static key: %w", errRejected)
+	}
+	if !peer.isRunning.Load() {
+		return nil, fmt.Errorf("%v is not running: %w", peer, errRejected)
 	}
 
 	handshake := &peer.handshake
@@ -461,49 +516,58 @@ func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 
 	var timestamp tai64n.Timestamp
 
-	handshake.mutex.RLock()
+	/* Scoped so the read lock is released by defer on EVERY exit.
+	 *
+	 * This window held six hand-placed RUnlocks, four of them added by the
+	 * suite work, and the function returned nil on every path. A seventh
+	 * early return added anywhere in it would have compiled, passed a review
+	 * skim, and deadlocked the device the first time it was hit: the
+	 * handshake.mutex.Lock() below would block forever, holding nothing a
+	 * watchdog would notice. The lock cannot simply be held to the end of the
+	 * function, because it is deliberately dropped before the replay and
+	 * flood logging and re-taken for writing. */
+	replay, flood, err := func() (bool, bool, error) {
+		handshake.mutex.RLock()
+		defer handshake.mutex.RUnlock()
 
-	if isZero(handshake.precomputedStaticStatic) {
-		handshake.mutex.RUnlock()
-		return nil
-	}
-	if err := KDF2(
-		s.NewHMAC,
-		chainKey,
-		key,
-		chainKey,
-		handshake.precomputedStaticStatic,
-	); err != nil {
-		handshake.mutex.RUnlock()
-		return nil
-	}
-	plainTimestamp, err := aeadOpen(s, key, msg.Timestamp, hash)
+		if isZero(handshake.precomputedStaticStatic) {
+			return false, false, fmt.Errorf("%v has no precomputed static-static secret, so its suite cannot serve this identity: %w", peer, errRejected)
+		}
+		if err := KDF2(
+			s.NewHMAC,
+			chainKey,
+			key,
+			chainKey,
+			handshake.precomputedStaticStatic,
+		); err != nil {
+			return false, false, fmt.Errorf("deriving the timestamp's decryption key: %w", err)
+		}
+		plainTimestamp, err := aeadOpen(s, key, msg.Timestamp, hash)
+		if err != nil {
+			return false, false, fmt.Errorf("the encrypted timestamp does not authenticate: %w: %w", err, errRejected)
+		}
+		if len(plainTimestamp) != len(timestamp) {
+			return false, false, fmt.Errorf("the decrypted timestamp is %d bytes, want %d: %w",
+				len(plainTimestamp), len(timestamp), errRejected)
+		}
+		copy(timestamp[:], plainTimestamp)
+		if err := mixHash(s.NewHash, hash, hash, msg.Timestamp); err != nil {
+			return false, false, fmt.Errorf("mixing the encrypted timestamp into the transcript: %w", err)
+		}
+
+		// protect against replay & flood
+		return !timestamp.After(handshake.lastTimestamp),
+			time.Since(handshake.lastInitiationConsumption) <= HandshakeInitationRate,
+			nil
+	}()
 	if err != nil {
-		handshake.mutex.RUnlock()
-		return nil
+		return nil, err
 	}
-	if len(plainTimestamp) != len(timestamp) {
-		handshake.mutex.RUnlock()
-		return nil
-	}
-	copy(timestamp[:], plainTimestamp)
-	if err := mixHash(s.NewHash, hash, hash, msg.Timestamp); err != nil {
-		handshake.mutex.RUnlock()
-		return nil
-	}
-
-	// protect against replay & flood
-
-	replay := !timestamp.After(handshake.lastTimestamp)
-	flood := time.Since(handshake.lastInitiationConsumption) <= HandshakeInitationRate
-	handshake.mutex.RUnlock()
 	if replay {
-		device.log.Verbosef("%v - ConsumeMessageInitiation: handshake replay @ %v", peer, timestamp)
-		return nil
+		return nil, fmt.Errorf("%v - handshake replay @ %v: %w", peer, timestamp, errRejected)
 	}
 	if flood {
-		device.log.Verbosef("%v - ConsumeMessageInitiation: handshake flood", peer)
-		return nil
+		return nil, fmt.Errorf("%v - handshake flood: %w", peer, errRejected)
 	}
 
 	// update handshake state
@@ -512,14 +576,14 @@ func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	defer handshake.mutex.Unlock()
 
 	if err := handshake.setSuite(s); err != nil {
-		return nil
+		return nil, fmt.Errorf("%v cannot hold suite %q: %w", peer, s.Name(), err)
 	}
 	/* Copies, not the scratch slices: those are zeroed on the way out. */
 	handshake.hash = bytes.Clone(hash)
 	handshake.chainKey = bytes.Clone(chainKey)
 	handshake.remoteIndex = msg.Sender
 	if err := handshake.remoteEphemeral.SetBytes(msg.Ephemeral); err != nil {
-		return nil
+		return nil, fmt.Errorf("%v cannot hold the sender's ephemeral: %w: %w", peer, err, errRejected)
 	}
 	if timestamp.After(handshake.lastTimestamp) {
 		handshake.lastTimestamp = timestamp
@@ -530,7 +594,7 @@ func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	}
 	handshake.state = handshakeInitiationConsumed
 
-	return peer
+	return peer, nil
 }
 
 func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error) {
