@@ -1199,3 +1199,29 @@ func TestWriteAfterCloseIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestHMACConstructionFailsClosed drives the Wc_HmacSetKey failure path, which
+// is the one path on which the key copy was dropped unwiped.
+//
+// The wipe itself cannot be observed from a test -- the buffer is a local that
+// is unreachable the moment the constructor returns -- so what is pinned here
+// is that the path is reachable and taken, and that it fails closed: no hash
+// value escapes, and the wolfCrypt code is reported rather than swallowed.
+// An unsupported hash type is the trigger; wolfCrypt answers BAD_FUNC_ARG.
+func TestHMACConstructionFailsClosed(t *testing.T) {
+	const unsupportedHashType = 99
+
+	h, err := newHMAC(unsupportedHashType, sha256Size)([]byte("a key long enough to be a key"))
+	if err == nil {
+		t.Fatal("an unsupported hash type constructed an HMAC")
+	}
+	if h != nil {
+		t.Errorf("a failed construction returned a usable hash: %#v", h)
+	}
+	if !errors.Is(err, ErrWolfCrypt) {
+		t.Errorf("error %v does not wrap ErrWolfCrypt", err)
+	}
+	if !strings.Contains(err.Error(), "Wc_HmacSetKey") {
+		t.Errorf("error %v does not name the call that failed", err)
+	}
+}

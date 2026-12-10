@@ -411,6 +411,16 @@ func (k P256) GenerateKey() (priv, pub []byte, err error) {
 	privLen := len(privBuf)
 	pubBuf := make([]byte, p256PublicKeySize)
 	pubLen := len(pubBuf)
+	// privBuf holds the raw private scalar and is returned on success, so the
+	// wipe is conditional on not getting there. Either export failing left a
+	// copy of the long-term static scalar on the Go heap until collection.
+	// NOT_COMPILED_IN is the reachable trigger, which this file treats as a
+	// configuration rather than a theoretical case.
+	defer func() {
+		if err != nil {
+			wcadapt.Zero(privBuf)
+		}
+	}()
 
 	wolfSSL.PRIVATE_KEY_UNLOCK()
 	privRet := wolfSSL.Wc_ecc_export_private_only(&key, privBuf, &privLen)
@@ -690,6 +700,18 @@ func newHMAC(hashType, size int) func(key []byte) (hash.Hash, error) {
 		}
 		owned := make([]byte, len(key))
 		copy(owned, key)
+		// On the KDF path this buffer is the HKDF chaining key or pseudorandom
+		// key -- the value the session keys are expanded from -- so no failure
+		// path may drop it unwiped. Ownership passes to h.key on success,
+		// where release() wipes it, which is why the defer asks whether the
+		// transfer happened: wiping unconditionally would clear the live MAC
+		// key. Deferred rather than written into the one error path below so
+		// that a path added later cannot skip it.
+		defer func() {
+			if h.key == nil {
+				wcadapt.Zero(owned)
+			}
+		}()
 		if ret := wolfSSL.Wc_HmacSetKey(h.ctx, hashType, owned, len(owned)); ret != 0 {
 			wolfSSL.Wc_HmacFree(h.ctx)
 			wolfSSL.Wc_HmacFreeAllocAligned(h.ctx)
