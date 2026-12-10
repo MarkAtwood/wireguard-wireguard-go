@@ -11,6 +11,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // deployedInitiationSize is the length of the deployed suite's initiation,
@@ -443,5 +444,89 @@ func TestRetiringASuiteSurvivesAConfigRoundTrip(t *testing.T) {
 	}
 	if a, b := uapiSuiteLines(conf), uapiSuiteLines(conf2); a != b {
 		t.Errorf("the configuration is not stable across a round trip\nfirst:\n%s\nsecond:\n%s", a, b)
+	}
+}
+
+// TestTheDumpsAcceptSetIsConsistentWithTheRestOfIt covers the window the
+// hoisted suiteConfig read opened.
+//
+// IpcGetOperation read the accept set above every lock acquisition, on the
+// rationale that holding none of them at once leaves no order to get wrong.
+// The locked block that follows holds staticIdentity.RLock, which excludes
+// UnacceptSuite because that takes staticIdentity.Lock -- but a read taken
+// before that lock is acquired sits outside the exclusion. A retirement
+// landing in the window produced a dump naming accept_suite= for a suite the
+// device no longer accepted, and re-applying that dump resurrected it: the
+// round trip ReplaceSuites' own doc calls unacceptable
+// (WOLFGUARD-AGILITY-ru33.30).
+//
+// Driven by holding the identity for WRITING, which blocks the dump at its
+// first acquisition, retiring the suite while it is blocked, and then
+// releasing. With the read inside the block the dump cannot observe the
+// retired suite whatever the goroutine scheduling; with it hoisted, the read
+// has already happened by then.
+func TestTheDumpsAcceptSetIsConsistentWithTheRestOfIt(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+		t.Fatalf("accepting a second suite: %v", err)
+	}
+	// Premise: it really is in the dump before anything retires it.
+	before, err := device.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet: %v", err)
+	}
+	if !strings.Contains(before, "accept_suite="+sha384SuiteName) {
+		t.Fatalf("the suite is not in the dump to begin with, so this test establishes nothing:\n%s", before)
+	}
+
+	// Block the dump at its first lock.
+	device.staticIdentity.Lock()
+
+	type result struct {
+		out string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := device.IpcGet()
+		done <- result{out, err}
+	}()
+
+	// Give the goroutine time to reach the lock. If the read were still
+	// hoisted it would also have time to capture the pre-retirement set,
+	// which is the state this test exists to reject.
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case r := <-done:
+		device.staticIdentity.Unlock()
+		t.Fatalf("the dump completed while the identity was held for writing, so it holds no exclusion at all:\n%s", r.out)
+	default:
+	}
+
+	/* Retire it the way UnacceptSuite's last step does. UnacceptSuite itself
+	 * cannot be called here, because it takes the identity for writing and
+	 * this test is holding it -- which is precisely the exclusion the dump
+	 * relies on. */
+	device.suites.Lock()
+	c, ok := device.suites.accepted[sha384SuiteName]
+	if !ok {
+		device.suites.Unlock()
+		device.staticIdentity.Unlock()
+		t.Fatal("the suite vanished from the accept set before the test retired it")
+	}
+	delete(device.suites.accepted, sha384SuiteName)
+	device.releaseSizes(c.layout, sha384SuiteName)
+	device.suites.Unlock()
+
+	device.staticIdentity.Unlock()
+
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("IpcGet: %v", r.err)
+	}
+	if strings.Contains(r.out, "accept_suite="+sha384SuiteName) {
+		t.Errorf("the dump names a retired suite, so re-applying it would resurrect it:\n%s", r.out)
 	}
 }

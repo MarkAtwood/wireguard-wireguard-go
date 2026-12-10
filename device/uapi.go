@@ -71,13 +71,6 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 		buf.WriteByte('\n')
 	}
 
-	/* Read before any other lock is taken rather than inside the block below.
-	 * The configuration surface reports a peer's pinned suite too, which is
-	 * read under that peer's own lock, and this device's lock order is peers
-	 * then peer suite then device suites. Reading here holds none of them at
-	 * the same time, so there is no order to get wrong. */
-	acceptedSuites, localSuite := device.suiteConfig()
-
 	func() {
 		// lock required resources
 
@@ -89,6 +82,30 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 
 		device.peers.RLock()
 		defer device.peers.RUnlock()
+
+		/* Read HERE, inside the block, not hoisted above every lock.
+		 *
+		 * It was hoisted on the rationale that holding none of the locks at
+		 * once leaves no order to get wrong. That protection was not real:
+		 * the deviceIdentifier call below takes device.suites.RLock from
+		 * inside this same block anyway, so the hoist bought nothing for the
+		 * identifier while suggesting to the next editor that a suites-lock
+		 * call here is protected.
+		 *
+		 * It also cost the only thing making the accept set and the rest of
+		 * the dump mutually consistent. This block holds
+		 * staticIdentity.RLock, which excludes UnacceptSuite because that
+		 * takes staticIdentity.Lock -- but a read taken BEFORE that lock is
+		 * acquired sits outside the exclusion. An UnacceptSuite(B) landing in
+		 * the window produced a dump naming accept_suite=B for a suite the
+		 * device no longer accepted, and re-applying that dump resurrected
+		 * the retired suite: the round trip ReplaceSuites' own doc calls
+		 * unacceptable (WOLFGUARD-AGILITY-ru33.30).
+		 *
+		 * Order-legal: device.suites is the innermost documented level and
+		 * peers sits above it, which is the same nesting the
+		 * deviceIdentifier call below already performs. */
+		acceptedSuites, localSuite := device.suiteConfig()
 
 		// serialize device related values
 
