@@ -219,3 +219,137 @@ func TestMessagesAreFramedUnderTheSuiteTheyWereBuiltUnder(t *testing.T) {
 		t.Error("the swapped framing routes to the same suite, so the window was harmless")
 	}
 }
+
+// TestCalculatePaddingSize pins the transport padding rule, which no test in
+// this tree or upstream's covered.
+//
+// The function is byte-identical to upstream wireguard-go at 8285b6e, and
+// upstream has no test for it either, so this is inherited untested code
+// rather than a wolfGuard regression risk. That is the reason to pin it: the
+// agility work rewrote the send path around it, and a change here is invisible
+// to every other oracle available. Padding lives INSIDE the AEAD and the
+// receiver strips it by the inner IP length, so a wrong multiple still
+// decrypts, still routes and still answers a ping -- no interop row, at any
+// suite or load, can see it. What it would change is the length of every
+// datagram on the wire, which is a traffic-analysis property.
+//
+// The expectations are worked out by hand from the rule -- round the size up
+// to the next multiple of PaddingMultiple, clamp to the mtu -- not captured
+// from this function's output.
+func TestCalculatePaddingSize(t *testing.T) {
+	if PaddingMultiple != 16 {
+		t.Fatalf("PaddingMultiple is %d; this table is worked out for 16", PaddingMultiple)
+	}
+
+	for _, c := range []struct {
+		size, mtu, want int
+	}{
+		// mtu 0 disables the clamp, leaving a pure round-up.
+		{0, 0, 0}, {1, 0, 15}, {15, 0, 1}, {16, 0, 0}, {17, 0, 15}, {31, 0, 1}, {32, 0, 0},
+
+		// Inside a typical mtu. 1408 is 88*16 exactly, so it needs nothing;
+		// 1409 rounds to 1424, which the clamp cuts back to the mtu.
+		{0, 1420, 0}, {1, 1420, 15}, {15, 1420, 1}, {16, 1420, 0},
+		{1408, 1420, 0}, {1409, 1420, 11}, {1419, 1420, 1}, {1420, 1420, 0},
+
+		// Above the mtu the size is reduced modulo it first. Reachable because
+		// the caller loads the mtu atomically at send time, so a packet read
+		// under a larger mtu can be padded under a smaller one.
+		{1421, 1420, 15}, {2840, 1420, 0}, {2841, 1420, 15},
+
+		// An mtu below PaddingMultiple, where the clamp does all the work.
+		{1, 8, 7}, {8, 8, 0}, {9, 8, 7},
+	} {
+		if got := calculatePaddingSize(c.size, c.mtu); got != c.want {
+			t.Errorf("calculatePaddingSize(%d, %d) = %d, want %d", c.size, c.mtu, got, c.want)
+		}
+	}
+
+	/* Invariants over a sweep, which a table of chosen points cannot state.
+	 *
+	 * Note what is NOT asserted: for a size above the mtu the result can carry
+	 * the datagram past it -- 1421 under an mtu of 1420 pads to 1436. That is
+	 * upstream's behaviour and it is left exactly as upstream has it; pinning
+	 * the value is not a claim that it is right. */
+	for _, mtu := range []int{0, 1, 8, 16, 60, 1420, 9000} {
+		for size := 0; size <= 300; size++ {
+			got := calculatePaddingSize(size, mtu)
+			if got < 0 {
+				t.Fatalf("calculatePaddingSize(%d, %d) = %d, negative", size, mtu, got)
+			}
+			if mtu == 0 && got >= PaddingMultiple {
+				t.Fatalf("calculatePaddingSize(%d, 0) = %d, a round-up adds less than %d",
+					size, got, PaddingMultiple)
+			}
+			if mtu != 0 && size <= mtu && size+got > mtu {
+				t.Fatalf("calculatePaddingSize(%d, %d) = %d, which overruns the mtu",
+					size, mtu, got)
+			}
+		}
+	}
+}
+
+// TestTransportHeaderConstantsAgree ties the two constant sets that describe
+// the same sixteen bytes to one hand-written header.
+//
+// The transport header is addressed twice, in opposite directions and by
+// different names. RoutineEncryption writes it with literal slice indices --
+// header[0:4], [4:8], [8:16] (send.go:508-514) -- while the receive path reads
+// it through MessageTransportOffsetReceiver, OffsetCounter and OffsetContent.
+// MessageTransportHeaderSize and MessageTransportOffsetContent are two names
+// for one boundary, declared 160 lines apart, and nothing asserted they are
+// equal. Changing one without the other silently moves the receive path off
+// the fields the send path writes.
+//
+// The oracle is the byte layout below, written out by hand and belonging to
+// neither constant set. It cannot catch a self-consistent relayout of both
+// sets at once; what it catches is the two drifting apart, which is the
+// failure a reader of either file alone cannot see.
+func TestTransportHeaderConstantsAgree(t *testing.T) {
+	// type 4 little-endian, then a receiver index, then a 64-bit counter.
+	header := []byte{
+		0x04, 0x00, 0x00, 0x00,
+		0xef, 0xbe, 0xad, 0xde,
+		0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+	}
+
+	if len(header) != MessageTransportHeaderSize {
+		t.Fatalf("MessageTransportHeaderSize is %d; the header written here is %d bytes",
+			MessageTransportHeaderSize, len(header))
+	}
+	// Fatal, not an error: every slice below indexes through these offsets, so
+	// continuing past a disagreement reads off the end of the header.
+	if MessageTransportHeaderSize != MessageTransportOffsetContent {
+		t.Fatalf("MessageTransportHeaderSize = %d but MessageTransportOffsetContent = %d; "+
+			"they name the same boundary",
+			MessageTransportHeaderSize, MessageTransportOffsetContent)
+	}
+
+	if got, want := header[0:MessageTransportOffsetReceiver], []byte{0x04, 0, 0, 0}; !bytes.Equal(got, want) {
+		t.Errorf("the type field is %x, want %x", got, want)
+	}
+	if got, want := header[MessageTransportOffsetReceiver:MessageTransportOffsetCounter],
+		[]byte{0xef, 0xbe, 0xad, 0xde}; !bytes.Equal(got, want) {
+		t.Errorf("the receiver field is %x, want %x", got, want)
+	}
+	if got, want := header[MessageTransportOffsetCounter:MessageTransportOffsetContent],
+		[]byte{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}; !bytes.Equal(got, want) {
+		t.Errorf("the counter field is %x, want %x", got, want)
+	}
+
+	/* An empty transport message is the header plus a tag, and a keepalive is
+	 * exactly that, which is how the receive path tells one from a data
+	 * packet. 32 is 16 + 16 under every suite in the tree, since
+	 * MinTransportOverhead is the floor across them. */
+	if MessageTransportSize != MessageTransportHeaderSize+MinTransportOverhead {
+		t.Errorf("MessageTransportSize = %d, want %d",
+			MessageTransportSize, MessageTransportHeaderSize+MinTransportOverhead)
+	}
+	if MessageKeepaliveSize != MessageTransportSize {
+		t.Errorf("MessageKeepaliveSize = %d but an empty transport message is %d",
+			MessageKeepaliveSize, MessageTransportSize)
+	}
+	if MessageTransportSize != 32 {
+		t.Errorf("MessageTransportSize = %d, want 32", MessageTransportSize)
+	}
+}
