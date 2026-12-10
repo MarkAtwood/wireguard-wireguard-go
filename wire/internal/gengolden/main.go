@@ -122,9 +122,9 @@ const frozenCookieReplySize = 72
 // goldenPath locates the golden file from this command's own source, not from
 // the current directory.
 //
-// It was the bare relative path "testdata/golden_wire.json", which holds for
-// go:generate and for the wire package's own test, both of which run with CWD
-// == wire/. It does not hold for the obvious hand invocation from the repo
+// It was the bare relative path "testdata/golden_wire.json", which holds
+// for go:generate and for the wire package's own test, both of which run with
+// CWD == wire/. It does not hold for the obvious hand invocation from the repo
 // root: verify mode could not find the file there, and -write would have
 // created a SECOND oracle at the repo root while the real one under
 // wire/testdata stayed untouched, leaving a stray committed-looking oracle in

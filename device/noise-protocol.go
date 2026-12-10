@@ -454,10 +454,34 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *
 	if err != nil {
 		return nil, nil, wire.Layout{}, err
 	}
-	/* The raw Diffie-Hellman output, on GC-recyclable heap until it is
-	 * overwritten. Every other secret in this function is zeroed and the pair
-	 * in ConsumeMessageResponse zeroes theirs, so this is a gap rather than
-	 * an exception. */
+	/* ss is the raw Diffie-Hellman shared secret: key material, freshly
+	 * allocated by the key exchange on the Go heap. Nothing scrubs it unless
+	 * this function does. The collector reclaims the backing array without
+	 * clearing it and is free to hand that same memory to a later allocation,
+	 * so an ss left alone can survive the handshake as readable bytes sitting
+	 * in reused heap -- exactly the kind of secret residue a key-agreement
+	 * step must not leave behind.
+	 *
+	 * The defer wipes it on every return path. That is not special handling:
+	 * it is the SAME discipline every secret in this function follows (key,
+	 * just below) and that the sibling consumeMessageResponse applies to its
+	 * own two DH outputs (:973 and :983). A DH result is key material, so
+	 * failing to wipe this one would be an inconsistency in that discipline,
+	 * not a defensible exception to it. (The previous wording here, "a gap
+	 * rather than an exception," meant exactly that -- the wipe CLOSES a gap
+	 * -- but read as though ss were the gash being left open, which is the
+	 * opposite of what the next line does. Hence this rewrite.)
+	 *
+	 * The wipe is best effort, which is true of every setZero in this package
+	 * (see the note at noise-helpers.go, "mostly impossible in Go at the
+	 * moment"). It clears the backing array this function holds -- the copy a
+	 * reader can point at. It does NOT reach two things, and cannot: the
+	 * transient copy KDF2's HMAC takes of ss while hashing it below, which is
+	 * instead cleared by the hash backend's own Close, and whatever the
+	 * compiler or runtime may have lifted into a register, a stack temporary
+	 * or a relocated allocation, which Go exposes no way to address. We wipe
+	 * the copy we can name and rely on the HMAC backend to wipe the copy it
+	 * made; the rest is the language's gap, not this call site's. */
 	defer setZero(ss)
 	key := make([]byte, peerSuite.AEADKeySize)
 	defer setZero(key)

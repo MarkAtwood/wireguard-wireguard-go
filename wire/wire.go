@@ -31,7 +31,7 @@
 // See DESIGN-2026-runtime-multisuite.md in the WOLFGUARD-AGILITY project.
 package wire
 
-// go:generate runs the VERIFIER, not the writer.
+// The directive below runs the VERIFIER, not the writer.
 //
 // gengolden's own documentation says rewriting moves the oracle and is a
 // deliberate act rather than a remedy for a failing test, and the directive

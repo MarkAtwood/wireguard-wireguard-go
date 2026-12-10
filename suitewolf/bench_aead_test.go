@@ -110,7 +110,7 @@ func BenchmarkOpenInPlaceAEAD(b *testing.B) {
 	buf := make([]byte, 0, payload+aead.Overhead())
 	sealed := aead.Seal(buf[:0], nonce, plain, nil)
 
-	work := make([]byte, len(sealed), len(sealed))
+	work := make([]byte, len(sealed))
 	b.SetBytes(payload)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
