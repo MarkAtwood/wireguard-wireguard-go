@@ -155,7 +155,28 @@ func trialSeal(name []byte, a cipher.AEAD) (err error) {
 	 * uses -- the trial would pass while the function the data path needs
 	 * went untested. One block of data reaches the same call the transport
 	 * does. */
-	_ = a.Seal(nil, make([]byte, a.NonceSize()), make([]byte, 16), nil)
+	/* A nonce the transport counter cannot produce.
+	 *
+	 * This runs on the real session AEADs: BeginSymmetricSession trials both
+	 * keypair.send and keypair.receive, built from the derived sendKey and
+	 * recvKey. An all-zero nonce is not a spare value -- a transport nonce is
+	 * zero everywhere except the counter at TransportNonceCounterOffset, and
+	 * the first packet of a session carries counter 0 -- so trialling with
+	 * zeros encrypted under exactly the (key, nonce) pair the first real data
+	 * packet then uses, in both directions, for every session.
+	 *
+	 * Nothing discloses the trial ciphertext today; it is dropped on the next
+	 * line. But the only thing between that and a real nonce reuse is this
+	 * assignment to _, and the next edit that returns or logs the trial
+	 * output for diagnostics would turn a discarded value into a disclosed
+	 * one. All-0xFF is provably outside the counter's range: bytes 0 to
+	 * TransportNonceCounterOffset are never written, and RejectAfterMessages
+	 * stops the counter long before 2^64-1 (WOLFGUARD-AGILITY-ru33.44). */
+	nonce := make([]byte, a.NonceSize())
+	for i := range nonce {
+		nonce[i] = 0xff
+	}
+	_ = a.Seal(nil, nonce, make([]byte, 16), nil)
 	return nil
 }
 

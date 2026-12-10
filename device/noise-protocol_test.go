@@ -6,7 +6,9 @@
 package device
 
 import (
+	"bytes"
 	"crypto/cipher"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -387,4 +389,68 @@ func TestAnAEADThatCannotEncryptIsRefusedNotFatal(t *testing.T) {
 			t.Errorf("error %v is not classed as a build defect", err)
 		}
 	})
+}
+
+// recordingAEAD captures the nonce trialSeal encrypts under. Valid geometry,
+// no cryptography: the nonce is the only thing under test.
+type recordingAEAD struct {
+	cipher.AEAD
+	nonces [][]byte
+}
+
+func (a *recordingAEAD) NonceSize() int { return MinTransportNonceSize }
+func (a *recordingAEAD) Overhead() int  { return MinTransportOverhead }
+func (a *recordingAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
+	a.nonces = append(a.nonces, append([]byte(nil), nonce...))
+	return append(dst, make([]byte, len(plaintext)+MinTransportOverhead)...)
+}
+
+// TestTrialSealUsesANonceTheCounterCannotProduce guards against reusing a
+// (key, nonce) pair on the real session keys.
+//
+// checkTransportAEAD trials the live session AEADs: BeginSymmetricSession
+// calls it on both keypair.send and keypair.receive, built from the derived
+// sendKey and recvKey. So whatever nonce trialSeal picks is used under a key
+// the data path then uses for real, and it must be one the data path cannot
+// pick for itself.
+//
+// trialSeal used an all-zero nonce. A transport nonce is zero everywhere
+// except the counter at TransportNonceCounterOffset, and the first packet of
+// a session carries counter 0, so the trial encrypted under byte-for-byte the
+// nonce the first real data packet then used, in both directions, for every
+// session (WOLFGUARD-AGILITY-ru33.44).
+//
+// The oracle is the transport nonce layout itself, rebuilt here from
+// RoutineEncryption's own rule rather than read back out of trialSeal: the
+// data path writes ONLY counted[TransportNonceCounterOffset:], so the leading
+// TransportNonceCounterOffset bytes of any nonce it can produce are zero. A
+// trial nonce with a nonzero byte below that offset is therefore outside the
+// counter's whole 2^64 range, which is the property no enumeration could
+// check.
+func TestTrialSealUsesANonceTheCounterCannotProduce(t *testing.T) {
+	rec := &recordingAEAD{}
+	if err := checkTransportAEAD([]byte("recording-suite"), rec); err != nil {
+		t.Fatalf("checkTransportAEAD: %v", err)
+	}
+	if len(rec.nonces) != 1 {
+		t.Fatalf("trialSeal sealed %d times, want 1", len(rec.nonces))
+	}
+	trial := rec.nonces[0]
+	if len(trial) != rec.NonceSize() {
+		t.Fatalf("trial nonce is %d bytes, the aead's is %d", len(trial), rec.NonceSize())
+	}
+
+	// A nonce the data path can produce, built the way send.go builds it, for
+	// the counter value the first packet of a session carries.
+	reachable := make([]byte, rec.NonceSize())
+	binary.LittleEndian.PutUint64(reachable[TransportNonceCounterOffset:], 0)
+	if bytes.Equal(trial, reachable) {
+		t.Errorf("trial nonce %x is the nonce the first transport packet uses", trial)
+	}
+
+	// And it is outside the counter's entire range, not merely different from
+	// counter 0: the data path never writes below TransportNonceCounterOffset.
+	if isZero(trial[:TransportNonceCounterOffset]) {
+		t.Errorf("trial nonce %x has all-zero bytes below the counter offset, so some counter value reproduces it", trial)
+	}
 }
