@@ -285,7 +285,7 @@ func TestSetPrivateKeyUnpinsPeersOnDroppedSuites(t *testing.T) {
 // TestPrivateKeyOfAnyRegisteredLengthIsConfigurable covers the only path by
 // which private_key= reaches a device.
 //
-// FromHex insisted on exactly NoisePrivateKeySize, so every key exchange but
+// FromHex insisted on exactly FrozenPrivateKeySize, so every key exchange but
 // P-256 was unconfigurable: P-384's scalar is 48 bytes, SetBytes has always
 // accepted 1 to NoiseMaxPrivateKeySize, and the get side already emitted
 // Bytes() at whatever length the identity had. So a 48-byte identity was

@@ -100,8 +100,8 @@ func TestLegacyLayoutMatchesThePackageConstants(t *testing.T) {
 	if got := layout.ResponseSize(); got != FrozenResponseSize {
 		t.Errorf("layout response size = %d, FrozenResponseSize = %d", got, FrozenResponseSize)
 	}
-	if got := layout.PublicKeySize; got != NoisePublicKeySize {
-		t.Errorf("layout public key size = %d, NoisePublicKeySize = %d", got, NoisePublicKeySize)
+	if got := layout.PublicKeySize; got != FrozenPublicKeySize {
+		t.Errorf("layout public key size = %d, FrozenPublicKeySize = %d", got, FrozenPublicKeySize)
 	}
 }
 

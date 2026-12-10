@@ -25,12 +25,29 @@ const (
 	NoiseMaxPublicKeySize  = 97
 	NoiseMaxPrivateKeySize = 48
 
-	// NoisePublicKeySize and NoisePrivateKeySize are the sizes this build's
-	// suite uses, P-256. They remain the sizes new keys are created at until
-	// per-peer suite selection exists; at that point the length comes from the
-	// peer's suite instead.
-	NoisePublicKeySize  = 65
-	NoisePrivateKeySize = 32
+	/* FrozenPublicKeySize and FrozenPrivateKeySize are the key lengths of the
+	 * deployed frozen construction, P-256.
+	 *
+	 * Named Frozen rather than Noise for the reason mxp3.24 renamed the
+	 * message sizes: upstream declares NoisePublicKeySize and
+	 * NoisePrivateKeySize as 32 and 32, and has seven live reference sites.
+	 * Five of them do (*[NoisePublicKeySize]byte)(&pk), which cannot compile
+	 * against this fork's struct type, so a rebase surfaces them loudly. Two
+	 * are plain array declarations in noise-protocol.go that do not involve
+	 * the NoisePublicKey type at all --
+	 *
+	 *   Static [NoisePublicKeySize + poly1305.TagSize]byte
+	 *   precomputedStaticStatic [NoisePublicKeySize]byte
+	 *
+	 * -- and those would rebase cleanly at 32 instead of 81 and 65, with no
+	 * conflict and no compile error, on the file upstream edits most. Under
+	 * these names such a hunk does not compile (WOLFGUARD-AGILITY-ru33.26).
+	 *
+	 * Nothing in production reads them; they are the lengths new keys are
+	 * created at, asserted by the tests, until the length comes from a peer's
+	 * suite instead. */
+	FrozenPublicKeySize  = 65
+	FrozenPrivateKeySize = 32
 
 	NoisePresharedKeySize = 32
 )
@@ -134,7 +151,7 @@ func (key *NoisePublicKey) SetBytes(b []byte) error {
 
 // FromHex decodes a configured public key of whatever length the hex gives.
 //
-// It used to insist on NoisePublicKeySize, this build's P-256 length, which
+// It used to insist on FrozenPublicKeySize, this build's P-256 length, which
 // made a 32 byte X25519 peer impossible to configure at all. The length now
 // comes from the string, which is not the same thing as guessing a suite from
 // it: nothing here selects an algorithm. Hex is two characters per byte, so a
@@ -207,7 +224,7 @@ func (key NoisePrivateKey) Equals(tar NoisePrivateKey) bool {
 
 // FromHex takes the length from the string, as the public half does.
 //
-// Insisting on exactly NoisePrivateKeySize made every key exchange but
+// Insisting on exactly FrozenPrivateKeySize made every key exchange but
 // P-256 unconfigurable: this is the only path by which private_key= reaches
 // the device, SetBytes accepts 1 to NoiseMaxPrivateKeySize, and P-384's
 // scalar is 48 bytes. The get side already emits Bytes() at whatever length

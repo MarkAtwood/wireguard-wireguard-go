@@ -22,16 +22,16 @@ func TestKeyLengthsAfterGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newPrivateKey: %v", err)
 	}
-	if got := sk.Len(); got != NoisePrivateKeySize {
-		t.Errorf("private key length = %d, want %d", got, NoisePrivateKeySize)
+	if got := sk.Len(); got != FrozenPrivateKeySize {
+		t.Errorf("private key length = %d, want %d", got, FrozenPrivateKeySize)
 	}
 	if sk.IsZero() {
 		t.Error("newPrivateKey returned a zero key")
 	}
 
 	pk := sk.publicKeyOrFatal(t)
-	if got := pk.Len(); got != NoisePublicKeySize {
-		t.Errorf("public key length = %d, want %d; the export length was not honoured", got, NoisePublicKeySize)
+	if got := pk.Len(); got != FrozenPublicKeySize {
+		t.Errorf("public key length = %d, want %d; the export length was not honoured", got, FrozenPublicKeySize)
 	}
 	if pk.IsZero() {
 		t.Error("publicKey returned a zero key")
