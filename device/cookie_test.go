@@ -353,6 +353,25 @@ func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 		// ChaCha20-Poly1305 at 12, and the cookie is 48 because it is a MAC
 		// output and this suite's MAC is SHA-384.
 		{"chacha20", chachaSuiteName, 96, 24},
+		// 88 = 4 + 4 + 16 + (48 + 16): AES-GCM nonce 16, a 48-byte SHA-384
+		// cookie, a 16-byte GCM tag. The deployed agile suite, and the only
+		// create -> consume -> CheckMAC2 round trip run under AES-GCM at a
+		// SHA-384 width. What this row alone pins:
+		//   - WOLFGUARD-AGILITY-6ytx.55: the reply is 88 bytes with a 16-byte
+		//     nonce, the number the kernel frames, not the 72 Go and Rust once
+		//     pinned for every suite. The chacha20 row above is 96/24 (XChaCha),
+		//     so this is the only row that fixes 88.
+		//   - WOLFGUARD-AGILITY-ru33.71: ConsumeReply slices the cookie out of
+		//     the 88-byte reply; the round trip closing with CheckMAC2 is what
+		//     exercises that slice at this layout. Verified to fail: a seal-time
+		//     AAD transposition leaves ConsumeReply unable to open the reply.
+		//   - WOLFGUARD-AGILITY-3wbj: that AES-256-GCM takes the 48-byte SHA-384
+		//     digest cut to 32 and seals with it. The 48->32 cut itself is now
+		//     guarded one layer up by exactKey (ru33.59), which refuses a
+		//     mismatched key for ANY cipher, so chacha20 catches that too; this
+		//     row adds that AES-GCM specifically accepts the truncated key and
+		//     completes the reply, which 3wbj's wc_AesGcmSetKey once refused.
+		{"sha384-aesgcm", sha384SuiteName, 88, 16},
 	} {
 		t.Run(c.label, func(t *testing.T) {
 			s, layout := testSuite(t, c.name)
