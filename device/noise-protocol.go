@@ -123,12 +123,27 @@ const (
 // panic cipher.AEAD's contract requires into an error.
 //
 // Seal has no error return, so a backend whose wolfCrypt call fails can only
-// panic, and there is no recover anywhere in device/, suitewolf/ or
-// suitewolfstock/. Seal runs in RoutineEncryption and in the handshake
-// workers, all goroutines, and a panic in a goroutine takes the process down.
-// So the one NOT_COMPILED_IN that every other path turns into a logged,
-// greppable error would instead kill the daemon on the first outbound packet,
-// triggered by a remote peer completing a handshake.
+// panic. Seal runs in RoutineEncryption and in the handshake workers, all
+// goroutines, and a panic in a goroutine takes the process down -- so the one
+// NOT_COMPILED_IN that every other path turns into a logged, greppable error
+// would instead kill the daemon, triggered by a remote peer.
+//
+// That panic is now recovered narrowly at each of the three call sites that
+// can reach a failing backend, all wrapping errAEADConstruction:
+//
+//   - here, the trial itself
+//   - aeadSeal, for the handshake AEAD
+//   - CookieChecker.CreateReply, for the cookie reply
+//
+// So trialSeal is not the only guard; it moves the DISCOVERY to session setup,
+// where a whole session is refused once, rather than leaving every packet to
+// find out and be dropped. This comment used to say there was no recover
+// anywhere in device/, suitewolf/ or suitewolfstock/, which was false the
+// moment it was written: the commit that added trialSeal added aeadSeal's
+// recover too, and a third followed. A reader taking that at face value would
+// conclude the data path is unguarded, and anyone removing one of the three
+// would find the comment agreeing it had never been there
+// (WOLFGUARD-AGILITY-ru33.11).
 //
 // One trial per session, at the rate handshakes complete rather than packets.
 func trialSeal(name []byte, a cipher.AEAD) (err error) {
