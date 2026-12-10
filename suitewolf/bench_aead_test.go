@@ -45,3 +45,47 @@ func BenchmarkSealThroughAEAD(b *testing.B) {
 		_ = aead.Seal(dst[:0], nonce, plaintext, nil)
 	}
 }
+
+// BenchmarkSealInPlaceAEAD is the transport send path exactly as send.go calls
+// it: dst is the packet buffer's own prefix, so the ciphertext and tag are
+// written over the plaintext with no allocation.
+func BenchmarkSealInPlaceAEAD(b *testing.B) {
+	Register()
+	aead, err := NewAESGCM(make([]byte, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	buf := make([]byte, payload, payload+aead.Overhead())
+
+	b.SetBytes(payload)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = aead.Seal(buf[:0], nonce, buf[:payload], nil)
+	}
+}
+
+// BenchmarkOpenInPlaceAEAD is the transport receive path as receive.go calls
+// it, content[:0] over content. The ciphertext is re-sealed each iteration
+// because Open consumes it in place.
+func BenchmarkOpenInPlaceAEAD(b *testing.B) {
+	Register()
+	aead, err := NewAESGCM(make([]byte, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	plain := make([]byte, payload)
+	buf := make([]byte, 0, payload+aead.Overhead())
+	sealed := aead.Seal(buf[:0], nonce, plain, nil)
+
+	work := make([]byte, len(sealed), len(sealed))
+	b.SetBytes(payload)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		copy(work, sealed)
+		if _, err := aead.Open(work[:0], nonce, work, nil); err != nil {
+			b.Fatalf("open: %v", err)
+		}
+	}
+}

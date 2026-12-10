@@ -516,7 +516,12 @@ func (device *Device) RoutineEncryption(id int) {
 			/* elem.packet[:0] as the destination is the documented way to
 			 * encrypt in place: the packet sits at elem.buffer's content
 			 * offset with the rest of the buffer spare, so the ciphertext and
-			 * tag land where the plaintext was. */
+			 * tag land where the plaintext was.
+			 *
+			 * A backend has to honour that to make it true. cipher.AEAD only
+			 * permits the aliasing; it does not require the implementation to
+			 * exploit it, and suitewolf went through a scratch buffer until
+			 * jd8h.7. Measure before trusting this comment on a new backend. */
 			elem.packet = aead.Seal(elem.packet[:0], counted, elem.packet, nil)
 
 			elem.packet = append(header[:], elem.packet[:]...)

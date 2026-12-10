@@ -11,6 +11,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"strings"
@@ -722,4 +723,126 @@ func TestHMACStillCorrectAfterClose(t *testing.T) {
 	if second := h2.Sum(nil); !bytes.Equal(first, second) {
 		t.Fatalf("same key and message gave %x then %x", first, second)
 	}
+}
+
+// TestAESGCMInPlace covers the aliasing the transport path relies on after the
+// backend was changed to write through dst's spare capacity instead of a
+// scratch buffer. The oracle is crypto/cipher, not this backend.
+func TestAESGCMInPlace(t *testing.T) {
+	key := make([]byte, aesGCM256KeySize)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	aead, err := NewAESGCM(key)
+	if err != nil {
+		t.Fatalf("NewAESGCM: %v", err)
+	}
+	nonce := make([]byte, gcmNonceSize)
+	for i := range nonce {
+		nonce[i] = byte(0xA0 + i)
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	oracle, err := cipher.NewGCMWithNonceSize(block, gcmNonceSize)
+	if err != nil {
+		t.Fatalf("cipher.NewGCMWithNonceSize: %v", err)
+	}
+
+	// Lengths that straddle the 16-byte block: empty, partial, exact, and a
+	// full transport payload. The in-place path differs from the copying one
+	// only in where bytes land, so a partial final block is the interesting
+	// case.
+	for _, n := range []int{0, 1, 15, 16, 17, 1424} {
+		t.Run(fmt.Sprintf("payload_%d", n), func(t *testing.T) {
+			plain := make([]byte, n)
+			for i := range plain {
+				plain[i] = byte(i % 251)
+			}
+			aad := []byte("additional data")
+
+			want := oracle.Seal(nil, nonce, plain, aad)
+
+			// In place: dst is the buffer's own prefix, which is what
+			// send.go passes.
+			buf := make([]byte, n, n+gcmTagSize)
+			copy(buf, plain)
+			got := aead.Seal(buf[:0], nonce, buf[:n], aad)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("in-place seal gave %x, stdlib gave %x", got, want)
+			}
+
+			// Out of place, via a nil dst, must agree with it.
+			if alt := aead.Seal(nil, nonce, plain, aad); !bytes.Equal(alt, want) {
+				t.Fatalf("out-of-place seal gave %x, stdlib gave %x", alt, want)
+			}
+
+			// Open in place, over the ciphertext this backend just produced.
+			work := make([]byte, len(got))
+			copy(work, got)
+			opened, err := aead.Open(work[:0], nonce, work, aad)
+			if err != nil {
+				t.Fatalf("in-place open: %v", err)
+			}
+			if !bytes.Equal(opened, plain) {
+				t.Fatalf("in-place open gave %x, want %x", opened, plain)
+			}
+		})
+	}
+
+	t.Run("a tampered tag is refused and the buffer is cleared", func(t *testing.T) {
+		plain := []byte("the plaintext that must not survive a bad tag")
+		sealed := aead.Seal(nil, nonce, plain, nil)
+
+		work := make([]byte, len(sealed))
+		copy(work, sealed)
+		work[len(work)-1] ^= 0x01
+
+		out, err := aead.Open(work[:0], nonce, work, nil)
+		if err == nil {
+			t.Fatal("Open accepted a tampered tag")
+		}
+		if out != nil {
+			t.Fatalf("Open returned %x alongside an error", out)
+		}
+		// The caller's buffer held the ciphertext and now holds whatever the
+		// failed decrypt left. It must not be the plaintext.
+		if bytes.Contains(work, plain) {
+			t.Fatal("the plaintext is readable in the buffer after a failed open")
+		}
+		for i, b := range work[:len(work)-gcmTagSize] {
+			if b != 0 {
+				t.Fatalf("byte %d of the body is %#x after a failed open, want cleared", i, b)
+			}
+		}
+	})
+
+	t.Run("a tampered body is refused", func(t *testing.T) {
+		plain := []byte("another plaintext")
+		sealed := aead.Seal(nil, nonce, plain, nil)
+		work := make([]byte, len(sealed))
+		copy(work, sealed)
+		work[0] ^= 0x80
+		if _, err := aead.Open(work[:0], nonce, work, nil); err == nil {
+			t.Fatal("Open accepted a tampered body")
+		}
+	})
+
+	t.Run("a dst with room appends rather than overwriting", func(t *testing.T) {
+		prefix := []byte("KEEP")
+		plain := []byte("payload")
+		dst := make([]byte, len(prefix), len(prefix)+len(plain)+gcmTagSize)
+		copy(dst, prefix)
+
+		got := aead.Seal(dst[:len(prefix)], nonce, plain, nil)
+		if !bytes.HasPrefix(got, prefix) {
+			t.Fatalf("Seal clobbered dst's existing bytes: %x", got)
+		}
+		want := oracle.Seal(nil, nonce, plain, nil)
+		if !bytes.Equal(got[len(prefix):], want) {
+			t.Fatalf("appended ciphertext %x, stdlib gave %x", got[len(prefix):], want)
+		}
+	})
 }

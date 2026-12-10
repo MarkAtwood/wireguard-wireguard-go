@@ -221,6 +221,27 @@ func NewAESGCM(key []byte) (cipher.AEAD, error) {
 func (a *aesGCM) NonceSize() int { return gcmNonceSize }
 func (a *aesGCM) Overhead() int  { return gcmTagSize }
 
+// sliceForAppend extends dst by n bytes, returning the whole slice and just
+// the appended region. It is the pattern crypto/cipher's own GCM uses.
+//
+// This is what makes an in-place call allocation free. cipher.AEAD lets a
+// caller pass buf[:0] as dst and buf as the input, and both transport paths do
+// exactly that, so the appended region aliases the input and wolfCrypt writes
+// over the packet in the buffer it arrived in. Without it, the backend
+// allocated a payload-sized scratch buffer and copied it back, once per packet.
+//
+// When dst has no room the behaviour is the old one: allocate and copy. The
+// handshake and cookie call sites pass a nil dst and land there.
+func sliceForAppend(dst []byte, n int) (head, tail []byte) {
+	if total := len(dst) + n; cap(dst) >= total {
+		head = dst[:total]
+	} else {
+		head = make([]byte, total)
+		copy(head, dst)
+	}
+	return head, head[len(dst):]
+}
+
 // withAes builds a keyed wolfCrypt AES context, runs fn, and frees it.
 func (a *aesGCM) withAes(fn func(aes *wolfSSL.Aes) error) error {
 	aes := wolfSSL.Wc_AesAllocAligned()
@@ -250,10 +271,18 @@ func (a *aesGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 		panic("suitewolf: incorrect nonce length given to AES-GCM")
 	}
 
-	out := make([]byte, len(plaintext))
-	tag := make([]byte, gcmTagSize)
+	// The ciphertext and the tag are written straight into dst's spare
+	// capacity, which for the transport path is the packet buffer itself.
+	//
+	// cipher.AEAD requires that dst's remaining capacity either be exactly
+	// plaintext's storage, via plaintext[:0], or not overlap plaintext at all.
+	// A partially overlapping dst would have body aliasing plaintext at a
+	// shifted offset and would corrupt it; that is the caller's contract to
+	// keep, and both transport call sites keep it.
+	head, out := sliceForAppend(dst, len(plaintext)+gcmTagSize)
+	body, tag := out[:len(plaintext)], out[len(plaintext):]
 	err := a.withAes(func(aes *wolfSSL.Aes) error {
-		if ret := wolfSSL.Wc_AesGcmEncrypt(aes, out, plaintext, nonce, tag, additionalData); ret != 0 {
+		if ret := wolfSSL.Wc_AesGcmEncrypt(aes, body, plaintext, nonce, tag, additionalData); ret != 0 {
 			return wcErr("Wc_AesGcmEncrypt", ret)
 		}
 		return nil
@@ -261,7 +290,7 @@ func (a *aesGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if err != nil {
 		panic("suitewolf: AES-GCM seal failed: " + err.Error())
 	}
-	return append(append(dst, out...), tag...)
+	return head
 }
 
 // Open authenticates and decrypts, appending the plaintext to dst.
@@ -276,7 +305,18 @@ func (a *aesGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 
 	split := len(ciphertext) - gcmTagSize
 	body, tag := ciphertext[:split], ciphertext[split:]
-	out := make([]byte, len(body))
+
+	// out is exactly split bytes, so the plaintext cannot reach the tag that
+	// follows it, and the decrypt can read the tag out of the caller's buffer
+	// rather than a copy. That matters because a copy taken here is captured
+	// by the closure below and escapes to the heap, which would put an
+	// allocation back on the per-packet path this change exists to clear.
+	//
+	// cipher.AEAD requires dst's spare capacity to be either exactly
+	// ciphertext's storage, via ciphertext[:0], or not to overlap it at all. A
+	// partially overlapping dst would put out on top of the tag; that is the
+	// caller's contract to keep, and both transport call sites keep it.
+	head, out := sliceForAppend(dst, split)
 
 	err := a.withAes(func(aes *wolfSSL.Aes) error {
 		if ret := wolfSSL.Wc_AesGcmDecrypt(aes, out, body, nonce, tag, additionalData); ret != 0 {
@@ -286,10 +326,19 @@ func (a *aesGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 	})
 	if err != nil {
 		/* An authentication failure and a mechanical failure are both reported
-		 * as a refusal, and neither reveals the plaintext. */
+		 * as a refusal, and neither reveals the plaintext.
+		 *
+		 * wolfCrypt masks its output to zero on a tag mismatch, but a
+		 * mechanical failure can return early with bytes already written, and
+		 * on the in-place path those bytes are in the caller's buffer. Clear
+		 * them rather than leave an unauthenticated partial plaintext where a
+		 * caller that ignored the error would read it. */
+		for i := range out {
+			out[i] = 0
+		}
 		return nil, err
 	}
-	return append(dst, out...), nil
+	return head, nil
 }
 
 /* ---------- P-256 ECDH ---------- */
