@@ -225,8 +225,23 @@ func TestConsumeInitiationNamesItsRefusalsAndReleasesTheLock(t *testing.T) {
 		peerOfResponder.handshake.mutex.Unlock()
 
 		sendSuite, _ := peerOfInitiator.handshake.suiteInForce()
-		if _, err := responder.consumeMessageInitiation(sendSuite, initiation); err == nil {
+		_, err = responder.consumeMessageInitiation(sendSuite, initiation)
+		if err == nil {
 			t.Fatal("an initiation was accepted with no precomputed secret")
+		}
+		/* The error has to be the one raised INSIDE the window, or the
+		 * TryLock below is trivially true and the deadlock guard never ran.
+		 * Several checks exit before the read lock is taken -- a suite or
+		 * message-type mismatch, LookupPeer returning nil, a peer not running
+		 * -- and any of them would make this subtest a silent no-op. mxp3.8
+		 * recorded this lock window as a GOOD decision on the strength of
+		 * this test, so it is load-bearing for a recorded judgement
+		 * (WOLFGUARD-AGILITY-ru33.74). */
+		if !strings.Contains(err.Error(), "no precomputed static-static secret") {
+			t.Fatalf("the refusal came from outside the lock window, so this proves nothing about it: %v", err)
+		}
+		if !errors.Is(err, errRejected) {
+			t.Errorf("error %v does not wrap errRejected", err)
 		}
 
 		// If the window leaked its read lock, this never returns.
