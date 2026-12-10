@@ -67,7 +67,11 @@ func uapiSuiteLines(conf string) string {
 	var out strings.Builder
 	for _, line := range strings.Split(strings.TrimRight(conf, "\n"), "\n") {
 		switch key, _, _ := strings.Cut(line, "="); key {
-		case "accept_suite", "local_suite", "public_key", "suite":
+		// replace_suites is kept deliberately: without it the extract is
+		// additive and re-applies onto whatever a fresh device seeded, which
+		// is the defect jd8h.4 was about. A retired suite would come back and
+		// the round-trip tests would not notice.
+		case "replace_suites", "accept_suite", "local_suite", "public_key", "suite":
 			out.WriteString(line)
 			out.WriteByte('\n')
 		}
@@ -365,4 +369,79 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestRetiringASuiteSurvivesAConfigRoundTrip is the regression guard for a
+// retired suite coming back.
+//
+// initSuites seeds the deployed suite on every NewDevice and the set path is
+// otherwise additive, so a dump that merely omitted the retired suite did not
+// retire it: the restored device accepted it again because the seed put it
+// back and nothing in the configuration said to remove it. An operator's
+// deliberate migration step was reverted by a restart, with no error and
+// nothing in the get output to show it.
+func TestRetiringASuiteSurvivesAConfigRoundTrip(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	retire := "accept_suite=" + sha384SuiteName + "\n" +
+		"local_suite=" + sha384SuiteName + "\n" +
+		"unaccept_suite=" + LegacyHandshakeName + "\n"
+	if err := device.IpcSet(retire); err != nil {
+		t.Fatalf("retiring the deployed suite: %v", err)
+	}
+	if _, ok := device.acceptedSuite(LegacyHandshakeName); ok {
+		t.Fatal("the deployed suite was not retired in the first place")
+	}
+
+	conf, err := device.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet: %v", err)
+	}
+
+	// The dump has to say the set is a replacement. Without that line the
+	// restored device's seeded entry survives.
+	if !strings.Contains(conf, "replace_suites=true") {
+		t.Errorf("the dump does not state the accept set as a replacement:\n%s", conf)
+	}
+	if got := uapiValues(uapiDeviceLines(t, conf), "accept_suite"); len(got) != 1 || got[0] != sha384SuiteName {
+		t.Errorf("accept_suite lines = %v, want just %q", got, sha384SuiteName)
+	}
+
+	// Replay onto a fresh device, which has the deployed suite seeded.
+	restored := randDevice(t)
+	defer restored.Close()
+	if _, ok := restored.acceptedSuite(LegacyHandshakeName); !ok {
+		t.Fatal("a fresh device does not seed the deployed suite, so this proves nothing")
+	}
+	if err := restored.IpcSet(uapiSuiteLines(conf)); err != nil {
+		t.Fatalf("replaying the configuration: %v", err)
+	}
+
+	if _, ok := restored.acceptedSuite(LegacyHandshakeName); ok {
+		t.Error("the retired suite came back after a config round trip")
+	}
+	if restored.acceptsInitiationSize(deployedInitiationSize()) {
+		t.Errorf("the restored device still serves a %d byte initiation", deployedInitiationSize())
+	}
+	if restored.acceptsResponseSize(deployedResponseSize()) {
+		t.Errorf("the restored device still serves a %d byte response", deployedResponseSize())
+	}
+	if _, ok := restored.acceptedSuite(sha384SuiteName); !ok {
+		t.Errorf("the replacement did not install %q", sha384SuiteName)
+	}
+	local, _ := restored.localSuite()
+	if local == nil || string(local.Name()) != sha384SuiteName {
+		t.Errorf("the restored device initiates with %v, want %q", local, sha384SuiteName)
+	}
+
+	// And the round trip has to be stable: dumping the restored device gives
+	// the same configuration back.
+	conf2, err := restored.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet on the restored device: %v", err)
+	}
+	if a, b := uapiSuiteLines(conf), uapiSuiteLines(conf2); a != b {
+		t.Errorf("the configuration is not stable across a round trip\nfirst:\n%s\nsecond:\n%s", a, b)
+	}
 }

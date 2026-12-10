@@ -364,6 +364,60 @@ func (device *Device) UnacceptSuite(name string) error {
 	return nil
 }
 
+// ReplaceSuites empties the accept set and clears the suite this device
+// initiates with.
+//
+// It exists so a configuration can STATE the accept set rather than add to it.
+// initSuites seeds the deployed suite on every NewDevice, and the set path is
+// otherwise additive, so without this a dump that omits a retired suite does
+// not retire it: the restored device accepts it again because the seed put it
+// back and nothing in the configuration says to take it away. Retiring a suite
+// is the operation this product exists to perform, so "the old suite silently
+// returns after a restart" is not an acceptable round trip.
+//
+// It is the suite analogue of replace_peers, and the dump emits it ahead of the
+// accept_suite lines for the same reason that one is used: a replacement is the
+// only way to express absence.
+//
+// Peers pinned to a suite are unpinned rather than left dangling, which is the
+// same invariant UnacceptSuite enforces by refusing: a peer pinned to a suite
+// the device does not accept goes on initiating in it while the device can no
+// longer route the response. Refusing is not available here, because the whole
+// point is to clear the set before it is restated, so unpinning is what keeps
+// the invariant. An unpinned peer uses the device's local suite, which the
+// configuration restates immediately after.
+//
+// The device is left with NO local suite until one is set, and cannot
+// initiate until then. That is the same transient replace_peers creates, and
+// the dump always follows this with accept_suite and local_suite lines.
+func (device *Device) ReplaceSuites() {
+	/* Peers, then each peer's suite, then the device's suites. That is the
+	 * order SetPrivateKey takes them in, and peer.suiteMu is above
+	 * device.suites, so the pins have to be cleared before the set is. */
+	device.peers.RLock()
+	defer device.peers.RUnlock()
+
+	for _, peer := range device.peers.keyMap {
+		peer.suiteMu.Lock()
+		if peer.suite != nil {
+			device.log.Verbosef("UAPI: %v - unpinning %q, the accept set is being replaced", peer, peer.suite.Name())
+			peer.suite = nil
+			peer.layout = wire.Layout{}
+		}
+		peer.suiteMu.Unlock()
+	}
+
+	device.suites.Lock()
+	defer device.suites.Unlock()
+
+	for name, c := range device.suites.accepted {
+		delete(device.suites.accepted, name)
+		device.releaseSizes(c.layout, name)
+	}
+	device.suites.local = nil
+	device.suites.localLayout = wire.Layout{}
+}
+
 // SetLocalSuite chooses the suite this device initiates with, which is also the
 // suite every peer that has no pinned suite of its own uses.
 //

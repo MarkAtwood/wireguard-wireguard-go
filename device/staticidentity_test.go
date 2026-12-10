@@ -7,13 +7,16 @@ package device
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/suitestd"
 	"golang.zx2c4.com/wireguard/tun/tuntest"
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 // registerOtherCurvesForTest makes X25519 and P-384 resolvable so a test can
@@ -179,4 +182,101 @@ func newTestPublicKey(tb testing.TB) NoisePublicKey {
 		tb.Fatal(err)
 	}
 	return sk.publicKeyOrFatal(tb)
+}
+
+// TestSetPrivateKeyUnpinsPeersOnDroppedSuites is the regression guard for a
+// peer stranded in a suite the device no longer accepts.
+//
+// SetPrivateKey drops accept-set entries its new identity cannot serve.
+// UnacceptSuite refuses that removal while a peer is still pinned to the
+// suite, because such a peer keeps initiating in it while the device can no
+// longer route the response, but SetPrivateKey cannot refuse: the identity is
+// already installed. So it must unpin instead, and the peer falls back to the
+// device's local suite.
+//
+// It did not fail closed before: the pre-computation loop computes the
+// static-static secret under the PEER's key exchange, and X25519 accepts the
+// same 32-byte scalar P-256 does, so the secret stayed valid, the initiation
+// went out, and only the response was discarded. Every handshake to that peer
+// failed forever with nothing in the configuration to say why.
+func TestSetPrivateKeyUnpinsPeersOnDroppedSuites(t *testing.T) {
+	registerOtherCurvesForTest(t)
+
+	// No private key yet, which is what admits a foreign-curve suite: suites
+	// and peers may be configured before the key, and that is the order
+	// wg-quick writes.
+	tun := tuntest.NewChannelTUN()
+	device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelSilent, ""))
+	defer device.Close()
+
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i + 1)
+	}
+	var peerKey NoisePublicKey
+	if err := peerKey.SetBytes(raw); err != nil {
+		t.Fatalf("building a peer key: %v", err)
+	}
+
+	// One set operation, in the order the bead reports: accept the suite, pin
+	// a peer to it, then install an identity that cannot serve it.
+	sk, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating an identity: %v", err)
+	}
+	// Two operations, because UAPI puts every line after the first
+	// public_key= in peer context, so a device-level private_key cannot
+	// follow a peer in one set. Accepting suites and peers before the key
+	// arrives and keying afterwards is ordinary operation either way.
+	conf := "accept_suite=" + x25519SuiteName + "\n" +
+		peerLine(t, peerKey, "suite="+x25519SuiteName)
+	if err := device.IpcSet(conf); err != nil {
+		t.Fatalf("configuring suites and the peer: %v", err)
+	}
+	if err := device.IpcSet("private_key=" + hex.EncodeToString(sk.Bytes()) + "\n"); err != nil {
+		t.Fatalf("installing the identity: %v", err)
+	}
+
+	peer := device.LookupPeer(peerKey)
+	if peer == nil {
+		t.Fatal("the peer was not configured")
+	}
+
+	// The suite must be gone from the accept set, as before.
+	if _, ok := device.acceptedSuite(x25519SuiteName); ok {
+		t.Errorf("%q is still accepted by an identity that cannot serve it", x25519SuiteName)
+	}
+
+	// And the peer must no longer be pinned to it.
+	peer.suiteMu.RLock()
+	pinned := peer.suite
+	layout := peer.layout
+	peer.suiteMu.RUnlock()
+	if pinned != nil {
+		t.Fatalf("the peer is still pinned to %q, which the device no longer accepts", pinned.Name())
+	}
+	if layout != (wire.Layout{}) {
+		t.Error("the peer kept the dropped suite's layout after being unpinned")
+	}
+
+	// An unpinned peer uses the device's local suite, so it has to resolve to
+	// something usable rather than to nothing.
+	s, _ := peer.suiteFor()
+	if s == nil {
+		t.Fatal("the unpinned peer resolves to no suite at all")
+	}
+	if err := device.staticIdentityUsableWith(s.KEX); err != nil {
+		t.Errorf("the unpinned peer fell back to a suite this identity cannot serve: %v", err)
+	}
+
+	// The dump must be replayable. Before the fix it named the dropped suite
+	// in the peer's suite= line while omitting it from accept_suite=, so the
+	// set path rejected its own get output.
+	conf2, err := device.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet: %v", err)
+	}
+	if strings.Contains(conf2, x25519SuiteName) {
+		t.Errorf("the dump still names the dropped suite:\n%s", conf2)
+	}
 }

@@ -16,6 +16,7 @@ import (
 	"golang.zx2c4.com/wireguard/rwcancel"
 	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 type Device struct {
@@ -302,17 +303,62 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 	 * this function already takes them in through device.kex(). Nothing here
 	 * may call kex(), localSuite() or acceptedSuite(): they take the suites
 	 * lock for reading and it is held for writing. */
-	device.suites.Lock()
+	/* Done in three phases because a peer's pin has to be cleared before the
+	 * suite it names leaves the accept set, and peer.suiteMu is taken ABOVE
+	 * device.suites, never below. Holding the suites write lock across the
+	 * unpinning would invert the order.
+	 *
+	 * Leaving the pin is not an option. UnacceptSuite refuses to remove a
+	 * suite that is still some peer's pinned one precisely because such a
+	 * peer goes on initiating in it while the device can no longer route the
+	 * response, so every handshake fails with nothing in the configuration to
+	 * say why. Here the identity is already installed and the removal cannot
+	 * be refused, which makes unpinning the only way to keep that invariant
+	 * rather than a reason to abandon it. It does not fail closed either: the
+	 * pre-computation loop below computes the static-static secret under the
+	 * PEER's key exchange, and X25519 accepts the same 32-byte scalar P-256
+	 * does, so the secret stays valid and the initiation goes out. */
+	device.suites.RLock()
+	dropping := make(map[string]acceptedSuite)
 	for name, c := range device.suites.accepted {
-		if err := device.staticIdentityUsableWith(c.suite.KEX); err == nil {
-			continue
+		if err := device.staticIdentityUsableWith(c.suite.KEX); err != nil {
+			dropping[name] = c
 		}
-		device.log.Errorf("%q cannot serve this device's identity, dropping it from the accept set: %v",
-			name, err)
-		delete(device.suites.accepted, name)
-		device.releaseSizes(c.layout, name)
 	}
-	device.suites.Unlock()
+	device.suites.RUnlock()
+
+	if len(dropping) > 0 {
+		/* An unpinned peer falls back to this device's local suite, which this
+		 * loop cannot have dropped: publicKey was derived from its key
+		 * exchange above, so staticIdentityUsableWith agrees about it. */
+		for _, peer := range device.peers.keyMap {
+			peer.suiteMu.Lock()
+			if pinned := peer.suite; pinned != nil {
+				if _, gone := dropping[string(pinned.Name())]; gone {
+					peer.suite = nil
+					peer.layout = wire.Layout{}
+					device.log.Errorf("%v - its pinned suite %q cannot serve this device's identity, unpinning it; it now uses this device's local suite",
+						peer, pinned.Name())
+				}
+			}
+			peer.suiteMu.Unlock()
+		}
+
+		device.suites.Lock()
+		for name, c := range dropping {
+			/* Re-read rather than trusting the snapshot: the entry is only
+			 * removed if it is still the one that was judged. */
+			if cur, ok := device.suites.accepted[name]; !ok || cur.suite != c.suite {
+				continue
+			}
+			err := device.staticIdentityUsableWith(c.suite.KEX)
+			device.log.Errorf("%q cannot serve this device's identity, dropping it from the accept set: %v",
+				name, err)
+			delete(device.suites.accepted, name)
+			device.releaseSizes(c.layout, name)
+		}
+		device.suites.Unlock()
+	}
 
 	/* Static-static DH pre-computations.
 	 *

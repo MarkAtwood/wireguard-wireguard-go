@@ -110,6 +110,12 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 		 * suite's state from the identifier that happened to be there first. */
 		sendf("identifier=%s", device.deviceIdentifier())
 
+		/* Stated as a replacement, not an addition. initSuites seeds the
+		 * deployed suite on every NewDevice and the set path is additive, so
+		 * without this line a dump that omits a retired suite would not
+		 * retire it on the way back in. */
+		sendf("replace_suites=true")
+
 		/* The accept set before the suite this device initiates with, because
 		 * that is the order the set operation needs them in: a local suite is
 		 * only settable once it is accepted. */
@@ -295,6 +301,13 @@ func (device *Device) handleDeviceLine(key, value string) error {
 		if err := device.SetLocalSuite(value); err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set local_suite to %q: %w", value, err)
 		}
+
+	case "replace_suites":
+		if value != "true" {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set replace_suites, invalid value: %v", value)
+		}
+		device.log.Verbosef("UAPI: Replacing the accept set")
+		device.ReplaceSuites()
 
 	case "replace_peers":
 		if value != "true" {
