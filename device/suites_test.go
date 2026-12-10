@@ -203,8 +203,14 @@ func TestSetSuiteRejectsNil(t *testing.T) {
 	var device Device
 	device.log = NewLogger(LogLevelSilent, "")
 	peer := &Peer{device: &device}
-	if err := peer.SetSuite(nil); err == nil {
-		t.Error("SetSuite accepted a nil suite")
+	/* The sentinel, not merely non-nil. SetSuite has four other refusal
+	 * paths before any pin -- LayoutFor, staticIdentityUsableWith,
+	 * staticStatic and accept-set membership -- so err == nil could not tell
+	 * the nil guard from any of them, and this file matches
+	 * errSuiteNotAccepted and errSuiteInForce elsewhere
+	 * (WOLFGUARD-AGILITY-ru33.81). */
+	if err := peer.SetSuite(nil); !errors.Is(err, errNoSuite) {
+		t.Errorf("SetSuite(nil) error = %v, want errNoSuite", err)
 	}
 }
 

@@ -241,8 +241,13 @@ func TestSetIdentifierRederivesTheAcceptSet(t *testing.T) {
 		t.Error("the local suite was replaced rather than re-derived in place")
 	}
 
-	if err := device.SetIdentifier(nil); err == nil {
-		t.Error("an empty identifier was accepted")
+	/* ErrEmptyIdentifier specifically. It is NOT wrapped in
+	 * ErrIdentifierGrammar, so err == nil could not distinguish "refused for
+	 * being empty" from "refused for being over the length limit" or "for a
+	 * non-printable byte" -- and this file matches ErrIdentifierGrammar
+	 * elsewhere (WOLFGUARD-AGILITY-ru33.81). */
+	if err := device.SetIdentifier(nil); !errors.Is(err, initialstate.ErrEmptyIdentifier) {
+		t.Errorf("SetIdentifier(nil) error = %v, want %v", err, initialstate.ErrEmptyIdentifier)
 	}
 }
 
@@ -305,8 +310,10 @@ func TestUAPIRoundTripsIdentifiers(t *testing.T) {
 		t.Errorf("want no peer identifier reported, got %d occurrences\n%s", n, plainOut.String())
 	}
 
-	if err := device.IpcSet(peerLine(t, peerKey, "peer_identifier=")); err == nil {
-		t.Error("an empty peer identifier was accepted")
+	// The UAPI handler wraps errEmptyIdentifier into the IPC error, so
+	// errors.Is reaches it; see WOLFGUARD-AGILITY-ru33.81.
+	if err := device.IpcSet(peerLine(t, peerKey, "peer_identifier=")); !errors.Is(err, errEmptyIdentifier) {
+		t.Errorf("an empty peer identifier error = %v, want errEmptyIdentifier", err)
 	}
 
 	/* The two spellings are now distinct, which restores the safety net every
