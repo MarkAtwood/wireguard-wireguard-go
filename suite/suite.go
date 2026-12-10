@@ -143,8 +143,15 @@ type Suite struct {
 	NewCookieAEAD func(key []byte) (cipher.AEAD, error)
 	// AEADKeySize is the AEAD's key length in bytes. Both AEADs take it.
 	AEADKeySize int
-	// KEX is the key exchange.
+	// KEX is the key exchange. In a hybrid suite it is the classical half, and
+	// it does all the authenticated static operations (es, se, ss) on its own.
 	KEX KEX
+	// Ephemeral, when set, is the KEM that augments the ephemeral exchange in a
+	// hybrid suite. It is nil for every pure Diffie-Hellman suite, which run
+	// the ephemeral exchange through KEX exactly as before; a non-nil Ephemeral
+	// means the handshake mixes both the classical ee secret and this KEM's
+	// secret into the chain. See DESIGN-2026-pq-hybrid-mlkem.md.
+	Ephemeral KEM
 	// State is the precomputed Noise initial state for this suite.
 	State initialstate.State
 
@@ -305,9 +312,27 @@ func Resolve(kex, kdf, aead string) (*Suite, error) {
 	tablesMu.RLock()
 	defer tablesMu.RUnlock()
 
-	kx, ok := kexByName[kex]
+	// A hybrid key-exchange name carries a classical half and a post-quantum
+	// half joined by '+'. The classical half is a KEX and does the
+	// authenticated static operations; the post-quantum half is a KEM used
+	// only for the ephemeral exchange. A plain name has no post-quantum half.
+	classicalKEX, pqKEM, ok := splitKEX(kex)
 	if !ok {
 		return nil, fmt.Errorf("%q: %w", kex, ErrUnknownKEX)
+	}
+	kx, ok := kexByName[classicalKEX]
+	if !ok {
+		return nil, fmt.Errorf("%q: %w", kex, ErrUnknownKEX)
+	}
+	var ephemeral KEM
+	if pqKEM != "" {
+		ephemeral, ok = kemByName[pqKEM]
+		if !ok {
+			// The classical half is known but the KEM is not in this binary,
+			// which is still "key exchange is not implemented" for the hybrid
+			// name as a whole.
+			return nil, fmt.Errorf("%q: %w", kex, ErrUnknownKEX)
+		}
 	}
 	k, ok := kdfByName[kdf]
 	if !ok {
@@ -338,6 +363,7 @@ func Resolve(kex, kdf, aead string) (*Suite, error) {
 		NewCookieAEAD: a.NewCookie,
 		AEADKeySize:   a.KeySize,
 		KEX:           kx,
+		Ephemeral:     ephemeral,
 	}, nil
 }
 
