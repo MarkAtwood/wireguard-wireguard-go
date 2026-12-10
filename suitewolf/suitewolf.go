@@ -141,6 +141,7 @@ type sha256Hash struct {
 var (
 	_ hash.Hash     = (*sha256Hash)(nil)
 	_ suite.ErrHash = (*sha256Hash)(nil)
+	_ io.Closer     = (*sha256Hash)(nil)
 )
 
 // NewSHA256 returns a wolfCrypt-backed SHA-256.
@@ -206,6 +207,28 @@ func (h *sha256Hash) Reset() {
 
 // Err reports a failure that Sum could not.
 func (h *sha256Hash) Err() error { return h.err }
+
+// Close releases the wolfCrypt context.
+//
+// This type's own code is the argument that there is something to release: if
+// wc_Sha256Free were a no-op, Reset would not call it and Sum would not defer
+// it on the snapshot. Whether a given build allocates inside wc_InitSha256
+// depends on its configuration -- WOLFSSL_SMALL_STACK_CACHE and the async
+// paths do, a plain build does not -- so this is build-conditional rather than
+// a certain leak. The asymmetry was not conditional: an instance that was
+// constructed, written, summed and dropped, which is every mixHash and every
+// cookieLabelHash, never had Free called on its main context at all.
+//
+// Idempotent, and latches ErrClosed so a later use fails loudly rather than
+// returning a zero digest.
+func (h *sha256Hash) Close() error {
+	if h.err == ErrClosed {
+		return nil
+	}
+	wolfSSL.Wc_Sha256Free(&h.ctx)
+	h.err = ErrClosed
+	return nil
+}
 
 func (h *sha256Hash) Size() int      { return sha256Size }
 func (h *sha256Hash) BlockSize() int { return sha256BlockSize }
@@ -519,6 +542,7 @@ type sha384Hash struct {
 var (
 	_ hash.Hash     = (*sha384Hash)(nil)
 	_ suite.ErrHash = (*sha384Hash)(nil)
+	_ io.Closer     = (*sha384Hash)(nil)
 )
 
 // NewSHA384 returns a wolfCrypt-backed SHA-384.
@@ -551,6 +575,22 @@ func (h *sha384Hash) Sum(b []byte) []byte {
 
 // Err reports a failure that Sum could not.
 func (h *sha384Hash) Err() error { return h.err }
+
+// Close releases the buffered input and latches ErrClosed.
+//
+// There is no wolfCrypt context here -- this type buffers and uses the
+// one-shot API -- so nothing is freed and nothing leaks. It exists so that
+// every hash in the tree is released the same way, through device.closeHash,
+// rather than a reader having to know which types need it. The buffer held the
+// data that was hashed, so it is dropped rather than left referenced.
+func (h *sha384Hash) Close() error {
+	if h.err == ErrClosed {
+		return nil
+	}
+	h.buf = nil
+	h.err = ErrClosed
+	return nil
+}
 
 func (h *sha384Hash) Reset() {
 	h.buf = nil

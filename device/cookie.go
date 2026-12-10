@@ -132,6 +132,7 @@ func (c *cookieKeyCache) derive(s *suite.Suite) (*cookieKeys, error) {
 // without SHA-256 compiled in still derives the keys its suites name.
 func cookieLabelHash(s *suite.Suite, label string, pk NoisePublicKey) ([]byte, error) {
 	h := s.NewHash()
+	defer closeHash(h)
 	if _, err := h.Write([]byte(label)); err != nil {
 		return nil, fmt.Errorf("hashing the %q label: %w", label, err)
 	}

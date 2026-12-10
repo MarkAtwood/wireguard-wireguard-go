@@ -253,6 +253,7 @@ type blake2sHash struct {
 var (
 	_ hash.Hash     = (*blake2sHash)(nil)
 	_ suite.ErrHash = (*blake2sHash)(nil)
+	_ io.Closer     = (*blake2sHash)(nil)
 )
 
 // NewBLAKE2s256 is the suite's transcript hash: unkeyed BLAKE2s at 32 bytes.
@@ -350,6 +351,22 @@ func (h *blake2sHash) Sum(b []byte) []byte {
 
 // Err reports a failure that Sum could not.
 func (h *blake2sHash) Err() error { return h.err }
+
+// Close releases the context and latches ErrClosed.
+//
+// wolfSSL's Blake2s is pure value data, so there is no C allocation to free
+// and nothing leaks; this exists so every hash in the tree is released the
+// same way, through device.closeHash, rather than a reader having to know
+// which types need it. The state held the message, so it is cleared.
+func (h *blake2sHash) Close() error {
+	if h.err == ErrClosed {
+		return nil
+	}
+	h.state = wolfSSL.Blake2s{}
+	h.inited = false
+	h.err = ErrClosed
+	return nil
+}
 
 func (h *blake2sHash) Size() int      { return h.size }
 func (h *blake2sHash) BlockSize() int { return blake2sBlockSize }

@@ -6,9 +6,13 @@
 package device
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
+	"golang.zx2c4.com/wireguard/suite"
+	"golang.zx2c4.com/wireguard/suitewolf"
 	"hash"
+	"io"
 	"testing"
 )
 
@@ -204,6 +208,78 @@ func TestFailedDigestIsNotTakenAsKeyMaterial(t *testing.T) {
 		noErr := func(key []byte) (hash.Hash, error) { return &plainHash{Hash: sha256.New()}, nil }
 		if _, err := hmacSum(noErr, key, input); err != nil {
 			t.Fatalf("a backend without an Err method was rejected: %v", err)
+		}
+	})
+}
+
+// TestEveryHashBackendIsReleasable covers the release path now that all five
+// hash types implement it.
+//
+// device.closeHash reaches Close by interface assertion, so a type that lacks
+// it is silently never released. Three of the five had no Close at all: the
+// wolfCrypt-backed plain hashes free a context in Reset and on the Sum
+// snapshot, so an instance that was constructed, written, summed and dropped
+// -- which is every mixHash and every cookieLabelHash -- released nothing.
+func TestEveryHashBackendIsReleasable(t *testing.T) {
+	registerBackend.Do(suitewolf.Register)
+	s, err := suite.Resolve(suitewolf.NameP256, suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256)
+	if err != nil {
+		t.Fatalf("resolving a suite: %v", err)
+	}
+
+	t.Run("the suite's hash is releasable", func(t *testing.T) {
+		h := s.NewHash()
+		if _, ok := h.(io.Closer); !ok {
+			t.Fatalf("%T does not implement io.Closer, so closeHash would never release it", h)
+		}
+		closeHash(h) // must not panic, and must be safe on a fresh hash
+	})
+
+	t.Run("the suite's hmac is releasable", func(t *testing.T) {
+		h, err := s.NewHMAC([]byte("a key"))
+		if err != nil {
+			t.Fatalf("NewHMAC: %v", err)
+		}
+		if _, ok := h.(io.Closer); !ok {
+			t.Fatalf("%T does not implement io.Closer", h)
+		}
+		closeHash(h)
+	})
+
+	t.Run("closing twice is safe", func(t *testing.T) {
+		// mixHash defers a close and a caller may close explicitly, so the
+		// second must be a no-op rather than a double free.
+		h := s.NewHash()
+		closeHash(h)
+		closeHash(h)
+	})
+
+	t.Run("a released hash reports rather than returning a zero digest", func(t *testing.T) {
+		h := s.NewHash()
+		if _, err := h.Write([]byte("x")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeHash(h)
+		_ = h.Sum(nil)
+		if suite.HashErr(h) == nil {
+			t.Error("a released hash summed with no error reported, so zeros would look like a digest")
+		}
+	})
+
+	t.Run("mixHash still works, so the deferred release is not premature", func(t *testing.T) {
+		// The release happens at function exit, after Sum. If it were early
+		// the transcript would be zeros and every handshake would fail.
+		dst := make([]byte, 32)
+		before := make([]byte, 32)
+		copy(before, dst)
+		if err := mixHash(s.NewHash, dst, []byte("transcript"), []byte("data")); err != nil {
+			t.Fatalf("mixHash: %v", err)
+		}
+		if bytes.Equal(dst, before) {
+			t.Fatal("mixHash produced no digest")
+		}
+		if isZero(dst) {
+			t.Fatal("mixHash produced zeros, so the hash was released before Sum")
 		}
 	})
 }

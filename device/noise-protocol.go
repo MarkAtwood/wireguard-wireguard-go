@@ -142,7 +142,20 @@ func trialSeal(name []byte, a cipher.AEAD) (err error) {
 			err = fmt.Errorf("suite %q cannot encrypt: %v: %w", name, r, errKeySize)
 		}
 	}()
-	_ = a.Seal(nil, make([]byte, a.NonceSize()), nil, nil)
+	/* A NON-EMPTY plaintext, which matters twice.
+	 *
+	 * An empty one is not a universally valid input: wolfCrypt's
+	 * XChaCha20-Poly1305 one-shot refuses a zero-length payload, so trialling
+	 * the cookie AEAD with nil refused every stock suite at acceptance. Found
+	 * by running the stockinterop suite, not by reading.
+	 *
+	 * It also picks the right code path. go-wolfssl routes an empty payload
+	 * through the incremental ChaCha API, so a nil trial would never touch
+	 * the one-shot Wc_ChaCha20Poly1305_Encrypt that every real data packet
+	 * uses -- the trial would pass while the function the data path needs
+	 * went untested. One block of data reaches the same call the transport
+	 * does. */
+	_ = a.Seal(nil, make([]byte, a.NonceSize()), make([]byte, 16), nil)
 	return nil
 }
 
@@ -229,6 +242,14 @@ func mixKey(newHMAC hmacFunc, dst, c, data []byte) error {
  * a suite naming SHA-384 mixes with SHA-384. */
 func mixHash(newHash func() hash.Hash, dst, h, data []byte) error {
 	hh := newHash()
+	/* Released like every other hash in the tree. A fresh one is built per
+	 * transcript mix, several per handshake message, and the wolfCrypt-backed
+	 * hashes free a context in Reset and on the Sum snapshot but had no Close
+	 * at all -- so an instance that was constructed, written, summed and
+	 * dropped, which is every call here, never released its main context.
+	 * Whether that leaks depends on the libwolfssl build; the asymmetry did
+	 * not. */
+	defer closeHash(hh)
 	if _, err := hh.Write(h); err != nil {
 		return fmt.Errorf("mixHash: %w", err)
 	}
