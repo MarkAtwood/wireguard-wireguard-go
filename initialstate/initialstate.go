@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 )
 
 // Errors reported when a suite's initial state cannot be derived. Each one
@@ -82,6 +83,7 @@ func Derive(newHash func() hash.Hash, name, identifier []byte) (State, error) {
 	if h == nil {
 		return State{}, ErrNilHash
 	}
+	defer closeHash(h)
 	if _, err := h.Write(name); err != nil {
 		return State{}, fmt.Errorf("hashing name %q: %w", name, err)
 	}
@@ -94,6 +96,10 @@ func Derive(newHash func() hash.Hash, name, identifier []byte) (State, error) {
 	if h == nil {
 		return State{}, ErrNilHash
 	}
+	// A deferred call's arguments are evaluated where it is written, so this
+	// releases the second context and the defer above still releases the
+	// first, despite both naming h.
+	defer closeHash(h)
 	if _, err := h.Write(chainKey); err != nil {
 		return State{}, fmt.Errorf("hashing the chain key for %q: %w", name, err)
 	}
@@ -106,6 +112,34 @@ func Derive(newHash func() hash.Hash, name, identifier []byte) (State, error) {
 	}
 
 	return State{ChainKey: chainKey, Hash: opening}, nil
+}
+
+// closeHash releases a hash backend that owns a resource the Go collector
+// cannot reclaim.
+//
+// The wolfCrypt backends allocate a C context per instance -- every hmacHash
+// through wc_HmacAllocAligned, and the plain hashes too on a build defining
+// WOLFSSL_SMALL_STACK_CACHE, which is the ordinary choice for small-stack and
+// embedded targets. A dropped context grows the C heap without creating the
+// Go-heap pressure that would trigger a collection, so the release has to be
+// deterministic rather than left to a finalizer.
+//
+// Derive is the per-handshake site: it is reached on every outbound initiation
+// including every retry, and it is the only site that builds TWO contexts, so
+// a peer that stays down leaves two per RekeyTimeout indefinitely. It was
+// missed by the sweep that fixed mixHash and cookieLabelHash because Derive
+// takes its constructor as a parameter and calls newHash(), which a grep for
+// the suite's method name cannot reach.
+//
+// io.Closer is used directly, unlike errHash below, because it is in the
+// standard library and carries no import cycle. The error is dropped
+// deliberately: every backend's Close returns nil, the value being there only
+// to satisfy the interface, and a failure to release is not something Derive's
+// caller can act on.
+func closeHash(h hash.Hash) {
+	if c, ok := h.(io.Closer); ok {
+		_ = c.Close()
+	}
 }
 
 // errHash is a hash.Hash whose primitive can fail. suite.HashErr is the

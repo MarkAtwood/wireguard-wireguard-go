@@ -300,3 +300,67 @@ func TestValidIdentifier(t *testing.T) {
 		}
 	})
 }
+
+// countingHash is a hash.Hash that records its releases and can be told to
+// report a failed primitive, which is the pair of behaviours the wolfCrypt
+// backends have and the pure-Go ones do not.
+//
+// The embedded hash does the real work, so this is a wrapper and not a second
+// implementation: the digests it produces are SHA-256's.
+type countingHash struct {
+	hash.Hash
+	err    error
+	closes *int
+}
+
+func (c countingHash) Err() error { return c.err }
+
+func (c countingHash) Close() error {
+	*c.closes++
+	return nil
+}
+
+// TestDeriveReleasesEveryHashItBuilds is the guard for the one per-handshake
+// site the "release every hash backend" sweep missed.
+//
+// Derive builds TWO contexts and released neither. It is reached on every
+// outbound initiation including retries, and the wolfCrypt backends' contexts
+// are C allocations the Go collector never reclaims, so on a build where
+// wc_InitSha256 allocates this was two unreclaimed contexts per initiation for
+// as long as a peer stayed unreachable.
+//
+// The failure path is covered too: a release that only happened on the way out
+// of a successful derivation would miss exactly the case where a backend is
+// failing, which is when Derive is called most often.
+func TestDeriveReleasesEveryHashItBuilds(t *testing.T) {
+	name := []byte("Noise_IKpsk2_TEST")
+
+	t.Run("both contexts on the success path", func(t *testing.T) {
+		closes := 0
+		newHash := func() hash.Hash {
+			return countingHash{Hash: sha256.New(), closes: &closes}
+		}
+		if _, err := Derive(newHash, name, []byte(wolfGuardID)); err != nil {
+			t.Fatalf("Derive: %v", err)
+		}
+		if closes != 2 {
+			t.Errorf("Derive released %d of the 2 hash contexts it built", closes)
+		}
+	})
+
+	t.Run("the first context when the derivation fails", func(t *testing.T) {
+		closes := 0
+		newHash := func() hash.Hash {
+			return countingHash{Hash: sha256.New(), err: errFailingPrimitive, closes: &closes}
+		}
+		_, err := Derive(newHash, name, []byte(wolfGuardID))
+		if !errors.Is(err, errFailingPrimitive) {
+			t.Fatalf("Derive error = %v, want it to wrap the backend failure", err)
+		}
+		// Derive returns at the first hashErr, so exactly one context exists
+		// to release. Nothing may be left behind on the way out.
+		if closes != 1 {
+			t.Errorf("a failed derivation released %d of the 1 hash context it built", closes)
+		}
+	})
+}
