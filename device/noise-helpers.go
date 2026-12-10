@@ -8,8 +8,10 @@ package device
 import (
 	"errors"
 	"fmt"
-	"golang.zx2c4.com/wireguard/suite"
 	"hash"
+	"io"
+
+	"golang.zx2c4.com/wireguard/suite"
 )
 
 /* KDF related functions.
@@ -29,11 +31,32 @@ import (
 
 type hmacFunc func(key []byte) (hash.Hash, error)
 
+// closeHash releases a hash's backend resources, if it holds any.
+//
+// The wolfCrypt backends allocate their context with wc_HmacAllocAligned,
+// which is C memory the Go collector never reclaims, so a context that is only
+// dropped leaks. Those backends implement io.Closer; the pure-Go backends
+// allocate nothing outside the Go heap and do not, which is why this tests for
+// the interface rather than widening hmacFunc's return type.
+//
+// Every construction site calls this with defer, on the failure paths too: a
+// Write or Sum that failed still leaves a context to release.
+//
+// The close error is discarded deliberately. Releasing a context cannot fail
+// in a way a caller can act on, these call sites are per-packet, and the
+// context is unusable either way.
+func closeHash(h hash.Hash) {
+	if c, ok := h.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
 func HMAC1(newHMAC hmacFunc, sum []byte, key, in0 []byte) error {
 	h, err := newHMAC(key)
 	if err != nil {
 		return fmt.Errorf("keying hmac: %w", err)
 	}
+	defer closeHash(h)
 	if _, err := h.Write(in0); err != nil {
 		return fmt.Errorf("hmac update: %w", err)
 	}
@@ -50,6 +73,7 @@ func HMAC2(newHMAC hmacFunc, sum []byte, key, in0, in1 []byte) error {
 	if err != nil {
 		return fmt.Errorf("keying hmac: %w", err)
 	}
+	defer closeHash(h)
 	if _, err := h.Write(in0); err != nil {
 		return fmt.Errorf("hmac update: %w", err)
 	}
@@ -88,6 +112,7 @@ func hmacSum(newHMAC hmacFunc, key []byte, ins ...[]byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("keying hmac: %w", err)
 	}
+	defer closeHash(h)
 	for _, in := range ins {
 		if _, err := h.Write(in); err != nil {
 			return nil, fmt.Errorf("hmac update: %w", err)

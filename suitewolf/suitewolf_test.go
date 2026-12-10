@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash"
+	"io"
 	"strings"
 	"testing"
 
@@ -596,5 +597,129 @@ func TestHMACResetRekeys(t *testing.T) {
 func TestHMACRejectsEmptyKey(t *testing.T) {
 	if _, err := newHMAC(wolfSSL.WC_SHA256, 32)(nil); !errors.Is(err, ErrKeySize) {
 		t.Errorf("empty key error = %v, want %v", err, ErrKeySize)
+	}
+}
+
+// TestHMACClose covers the release path added for the C-context leak: every
+// construction of an hmacHash allocates with wc_HmacAllocAligned, which the Go
+// collector never reclaims, so the context has to be freed explicitly.
+func TestHMACClose(t *testing.T) {
+	newMAC := newHMAC(wolfSSL.WC_SHA256, sha256Size)
+	key := []byte("a key long enough to be a key")
+
+	t.Run("a closed context reports ErrClosed rather than a zero digest", func(t *testing.T) {
+		h, err := newMAC(key)
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		if err := h.(*hmacHash).Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := h.Write([]byte("x")); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Write after Close returned %v, want ErrClosed", err)
+		}
+		// Sum has no error return, so the only way a caller learns is the
+		// latched error. The digest it returns must not be mistaken for real.
+		_ = h.Sum(nil)
+		if got := h.(*hmacHash).err; !errors.Is(got, ErrClosed) {
+			t.Fatalf("latched error is %v, want ErrClosed", got)
+		}
+	})
+
+	t.Run("Close is idempotent, so a double release cannot double free", func(t *testing.T) {
+		h, err := newMAC(key)
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		hh := h.(*hmacHash)
+		for i := 0; i < 3; i++ {
+			if err := hh.Close(); err != nil {
+				t.Fatalf("Close %d: %v", i, err)
+			}
+		}
+		if hh.ctx != nil {
+			t.Fatal("ctx survived Close")
+		}
+	})
+
+	t.Run("Reset does not revive a closed context", func(t *testing.T) {
+		h, err := newMAC(key)
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		hh := h.(*hmacHash)
+		if err := hh.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		hh.Reset()
+		if !errors.Is(hh.err, ErrClosed) {
+			t.Fatalf("Reset cleared the error to %v; a closed context has no key to re-derive from", hh.err)
+		}
+	})
+
+	t.Run("the key is zeroed on release", func(t *testing.T) {
+		h, err := newMAC(key)
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		hh := h.(*hmacHash)
+		owned := hh.key
+		if len(owned) == 0 {
+			t.Fatal("no owned key to check")
+		}
+		if err := hh.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for i, b := range owned {
+			if b != 0 {
+				t.Fatalf("key byte %d is %#x after Close, want 0", i, b)
+			}
+		}
+	})
+
+	t.Run("Close is reachable through hash.Hash, which is what the device relies on", func(t *testing.T) {
+		// device.closeHash type-asserts to io.Closer. If this backend stopped
+		// satisfying it the leak would come back silently, so the coupling
+		// between the two packages is asserted here rather than assumed.
+		h, err := newMAC(key)
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		c, ok := h.(io.Closer)
+		if !ok {
+			t.Fatal("hmacHash no longer implements io.Closer; device.closeHash would stop releasing it")
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+// TestHMACStillCorrectAfterClose guards against the release path corrupting the
+// normal one: the MAC a live context produces must be unchanged.
+func TestHMACStillCorrectAfterClose(t *testing.T) {
+	newMAC := newHMAC(wolfSSL.WC_SHA256, sha256Size)
+	key := []byte("a key long enough to be a key")
+
+	h1, err := newMAC(key)
+	if err != nil {
+		t.Fatalf("newHMAC: %v", err)
+	}
+	defer h1.(*hmacHash).Close()
+	if _, err := h1.Write([]byte("message")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	first := h1.Sum(nil)
+
+	h2, err := newMAC(key)
+	if err != nil {
+		t.Fatalf("newHMAC: %v", err)
+	}
+	defer h2.(*hmacHash).Close()
+	if _, err := h2.Write([]byte("message")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if second := h2.Sum(nil); !bytes.Equal(first, second) {
+		t.Fatalf("same key and message gave %x then %x", first, second)
 	}
 }

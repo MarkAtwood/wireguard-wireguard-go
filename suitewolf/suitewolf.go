@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"runtime"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 
@@ -72,6 +73,10 @@ const (
 var (
 	ErrWolfCrypt = errors.New("suitewolf: wolfCrypt returned an error")
 	ErrKeySize   = errors.New("suitewolf: key length does not match the primitive")
+	// ErrClosed is returned by a context that has already been released. It is
+	// a defect rather than a runtime condition: a released context cannot
+	// produce a MAC, and failing loudly beats returning a zero digest.
+	ErrClosed = errors.New("suitewolf: context is closed")
 )
 
 func wcErr(op string, ret int) error {
@@ -501,8 +506,54 @@ func newHMAC(hashType, size int) func(key []byte) (hash.Hash, error) {
 			return nil, wcErr("Wc_HmacSetKey", ret)
 		}
 		h.key = owned
+		// Backstop only. The C allocation is invisible to the Go collector, so
+		// a dropped context would otherwise grow the C heap without creating
+		// the Go-heap pressure that triggers a collection: the finalizer might
+		// not run until long after the process is out of memory. Deterministic
+		// Close on the construction sites is the actual fix; this catches a
+		// future site that forgets one.
+		runtime.SetFinalizer(h, (*hmacHash).finalize)
 		return h, nil
 	}
+}
+
+// finalize releases a context that was dropped without Close.
+func (h *hmacHash) finalize() {
+	h.release()
+}
+
+// Close releases the wolfCrypt context. It is idempotent and always returns
+// nil, the error being present only to satisfy io.Closer.
+//
+// Every construction site must call it, including after a failed Write or Sum,
+// because wc_HmacAllocAligned is a C allocation that the Go collector never
+// reclaims. On the packet paths it is called with defer: device.closeHash.
+//
+// Safe after Sum. wc_HmacFinal frees nothing -- wc_HmacFree releases the
+// internal state and wc_HmacFreeAllocAligned the allocation -- which is why
+// the construction-failure paths in newHMAC call that same pair.
+func (h *hmacHash) Close() error {
+	h.release()
+	return nil
+}
+
+// release frees the context once and marks the value unusable.
+func (h *hmacHash) release() {
+	if h.ctx == nil {
+		return
+	}
+	ctx := h.ctx
+	h.ctx = nil
+	// The value owns nothing now, so the backstop must not fire and free twice.
+	runtime.SetFinalizer(h, nil)
+	wolfSSL.Wc_HmacFree(ctx)
+	wolfSSL.Wc_HmacFreeAllocAligned(ctx)
+	// The key outlives the context otherwise, and it is the MAC's secret.
+	for i := range h.key {
+		h.key[i] = 0
+	}
+	h.key = nil
+	h.err = ErrClosed
 }
 
 func (h *hmacHash) Write(p []byte) (int, error) {
@@ -539,6 +590,12 @@ func (h *hmacHash) Sum(b []byte) []byte {
 
 // Reset re-keys the context so the value can be used for another MAC.
 func (h *hmacHash) Reset() {
+	// A closed context has no key to re-derive from and a nil C pointer to
+	// hand wolfCrypt, so keep the error rather than clearing it.
+	if h.ctx == nil {
+		h.err = ErrClosed
+		return
+	}
 	h.err = nil
 	if ret := wolfSSL.Wc_HmacSetKey(h.ctx, h.hashType, h.key, len(h.key)); ret != 0 {
 		h.err = wcErr("Wc_HmacSetKey", ret)

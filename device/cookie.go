@@ -152,6 +152,11 @@ func suiteMAC(s *suite.Suite, key, in []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("keying the cookie mac: %w", err)
 	}
+	// This is the leak-critical site: CheckMAC1 reaches it for every inbound
+	// handshake datagram that passes the length gate, before the rate limiter
+	// and before any authentication, and it computes the MAC before comparing
+	// it, so an invalid mac1 allocates a context too.
+	defer closeHash(h)
 	if _, err := h.Write(in); err != nil {
 		return nil, fmt.Errorf("updating the cookie mac: %w", err)
 	}
