@@ -252,6 +252,17 @@ func appendFields(dst []byte, fields []field) ([]byte, error) {
 	return dst, nil
 }
 
+// cut takes the next n bytes of owned, returning them and the offset past
+// them. The three-index slice caps the result at its own length, so a field
+// cannot later be grown into its neighbour by an append.
+//
+// It is the decode counterpart of appendFields, and it has no error to return:
+// every Parse function has already checked the message's total length against
+// the layout, so the offsets the layout prescribes are in bounds by then.
+func cut(owned []byte, off, n int) ([]byte, int) {
+	return owned[off : off+n : off+n], off + n
+}
+
 // AppendInitiation encodes m onto dst and returns the extended slice.
 func (l Layout) AppendInitiation(dst []byte, m *Initiation) ([]byte, error) {
 	dst = binary.LittleEndian.AppendUint32(dst, m.Type)
@@ -284,19 +295,11 @@ func (l Layout) ParseInitiation(b []byte) (*Initiation, error) {
 		Sender: binary.LittleEndian.Uint32(owned[4:8]),
 	}
 	off := 8
-	for _, dst := range []struct {
-		p *[]byte
-		n int
-	}{
-		{&m.Ephemeral, l.PublicKeySize},
-		{&m.Static, l.staticSize()},
-		{&m.Timestamp, l.timestampSize()},
-		{&m.MAC1, l.MACSize},
-		{&m.MAC2, l.MACSize},
-	} {
-		*dst.p = owned[off : off+dst.n : off+dst.n]
-		off += dst.n
-	}
+	m.Ephemeral, off = cut(owned, off, l.PublicKeySize)
+	m.Static, off = cut(owned, off, l.staticSize())
+	m.Timestamp, off = cut(owned, off, l.timestampSize())
+	m.MAC1, off = cut(owned, off, l.MACSize)
+	m.MAC2, _ = cut(owned, off, l.MACSize)
 	return m, nil
 }
 
@@ -373,18 +376,10 @@ func (l Layout) ParseResponse(b []byte) (*Response, error) {
 		Receiver: binary.LittleEndian.Uint32(owned[8:12]),
 	}
 	off := 12
-	for _, dst := range []struct {
-		p *[]byte
-		n int
-	}{
-		{&m.Ephemeral, l.PublicKeySize},
-		{&m.Empty, l.emptySize()},
-		{&m.MAC1, l.MACSize},
-		{&m.MAC2, l.MACSize},
-	} {
-		*dst.p = owned[off : off+dst.n : off+dst.n]
-		off += dst.n
-	}
+	m.Ephemeral, off = cut(owned, off, l.PublicKeySize)
+	m.Empty, off = cut(owned, off, l.emptySize())
+	m.MAC1, off = cut(owned, off, l.MACSize)
+	m.MAC2, _ = cut(owned, off, l.MACSize)
 	return m, nil
 }
 
@@ -443,15 +438,7 @@ func (l Layout) ParseCookieReply(b []byte) (*CookieReply, error) {
 		Receiver: binary.LittleEndian.Uint32(owned[4:8]),
 	}
 	off := 8
-	for _, dst := range []struct {
-		p *[]byte
-		n int
-	}{
-		{&m.Nonce, l.CookieNonceSize},
-		{&m.Cookie, l.CookieSize() + l.AEADOverhead},
-	} {
-		*dst.p = owned[off : off+dst.n : off+dst.n]
-		off += dst.n
-	}
+	m.Nonce, off = cut(owned, off, l.CookieNonceSize)
+	m.Cookie, _ = cut(owned, off, l.CookieSize()+l.AEADOverhead)
 	return m, nil
 }
