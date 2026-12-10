@@ -113,10 +113,19 @@ func TestMigrationResponderServesTwoLiveSuites(t *testing.T) {
 		t.Error("the unmoved peer did not stay on the device suite")
 	}
 
-	/* 5. The receive buffer has to fit the larger of the two as it arrives,
-	 *    which for the named suite means its name and length byte after the
-	 *    MACs. Sizing from the layout alone would truncate every SHA-384
-	 *    initiation by the length of its own name. */
+	/* 5. The accept set records the FRAMED length of each suite -- for a
+	 *    named suite, its name and length byte after the MACs -- because
+	 *    acceptsInitiationSize indexes that same map on the production
+	 *    pre-queue path. A layout-only map would drop every SHA-384
+	 *    initiation at the length gate, before any of it was parsed.
+	 *
+	 *    This used to say the receive buffer has to fit the larger of the
+	 *    two. It does not: receive.go and pools.go size their buffers from
+	 *    MaxMessageSize, a compile-time constant, which is what
+	 *    maxHandshakeSize's own doc records and what
+	 *    TestEveryHandshakeFitsTheReceiveBuffer checks. That rationale was
+	 *    corrected at the helper and left standing here, where it read as
+	 *    current (WOLFGUARD-AGILITY-ru33.73). */
 	want := sha384Layout.InitiationSize() + len(sha384SuiteName) + 1
 	if got := device.maxHandshakeSize(); got != want {
 		t.Errorf("maxHandshakeSize = %d, want %d (the larger of the two, framed with its name)", got, want)
