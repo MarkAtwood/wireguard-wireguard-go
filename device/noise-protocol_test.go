@@ -71,7 +71,7 @@ func TestBeginSymmetricSessionChecksBothAEADs(t *testing.T) {
 
 			// A real P-256 public key: 65 bytes X9.63, not 32, and it has
 			// to be on the curve for NewPeer's precomputation to succeed.
-			peerSK, err := newPrivateKey(testKEX())
+			peerSK, _, err := newKeyPair(testKEX())
 			if err != nil {
 				t.Fatalf("generating a peer identity: %v", err)
 			}
@@ -104,7 +104,7 @@ func TestBeginSymmetricSessionChecksBothAEADs(t *testing.T) {
 		device := randDevice(t)
 		defer device.Close()
 
-		peerSK, err := newPrivateKey(testKEX())
+		peerSK, _, err := newKeyPair(testKEX())
 		if err != nil {
 			t.Fatalf("generating a peer identity: %v", err)
 		}
@@ -274,7 +274,7 @@ func TestAEADConstructionFailureIsADefectNotARejection(t *testing.T) {
 
 	// A real P-256 point, so execution reaches the AEAD rather than dying at
 	// the key exchange on a zeroed ephemeral.
-	ephSK, err := newPrivateKey(testKEX())
+	ephSK, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating an ephemeral: %v", err)
 	}
@@ -505,7 +505,7 @@ func TestResponseRefusalsAreClassified(t *testing.T) {
 		dev := randDevice(t)
 		t.Cleanup(dev.Close)
 
-		remote, err := newPrivateKey(testKEX())
+		remote, _, err := newKeyPair(testKEX())
 		if err != nil {
 			t.Fatalf("generating a remote key: %v", err)
 		}
@@ -545,7 +545,7 @@ func TestResponseRefusalsAreClassified(t *testing.T) {
 
 		// A real point, so execution reaches the AEAD rather than dying at
 		// the key exchange on a zeroed ephemeral.
-		ephSK, err := newPrivateKey(testKEX())
+		ephSK, _, err := newKeyPair(testKEX())
 		if err != nil {
 			t.Fatalf("generating an ephemeral: %v", err)
 		}

@@ -26,7 +26,7 @@ func TestCookieMAC1(t *testing.T) {
 		checker   CookieChecker
 	)
 
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestCookieRejectsMessagesTooShortForItsMACs(t *testing.T) {
 	s := testLegacySuite(t)
 	macSize := s.NewHash().Size()
 
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func testSuite(tb testing.TB, name string) (*suite.Suite, wire.Layout) {
 func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 	registerChaCha20ForTest(t)
 
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +480,7 @@ func TestCookieStateIsClearedOnASuiteChange(t *testing.T) {
 		t.Fatalf("accepting a second suite: %v", err)
 	}
 
-	peerSK, err := newPrivateKey(testKEX())
+	peerSK, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a peer identity: %v", err)
 	}
@@ -902,7 +902,7 @@ func TestCookieCheckerDRBGIsReusedNotReinstantiated(t *testing.T) {
 func BenchmarkCookieReply(b *testing.B) {
 	s := testLegacySuite(b)
 
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -44,7 +44,7 @@ const rekeyRaceDuration = 2 * time.Second
 func TestRekeyUnderHandshakeLoad(t *testing.T) {
 	device := randDevice(t)
 
-	peerKey, err := newPrivateKey(testKEX())
+	peerKey, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestRekeyUnderHandshakeLoad(t *testing.T) {
 	 * then do nothing. */
 	var rekeys [2]NoisePrivateKey
 	for i := range rekeys {
-		k, err := newPrivateKey(testKEX())
+		k, _, err := newKeyPair(testKEX())
 		if err != nil {
 			t.Fatal(err)
 		}

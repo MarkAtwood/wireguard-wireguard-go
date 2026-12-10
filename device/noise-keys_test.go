@@ -18,15 +18,33 @@ import (
 // keys at the maximum size requires, means a length that is not updated leaves
 // the key holding trailing zeros as though they were part of it.
 func TestKeyLengthsAfterGeneration(t *testing.T) {
-	sk, err := newPrivateKey(testKEX())
+	sk, pub, err := newKeyPair(testKEX())
 	if err != nil {
-		t.Fatalf("newPrivateKey: %v", err)
+		t.Fatalf("newKeyPair: %v", err)
+	}
+
+	/* The public key the generate RETURNED must be the point the private key
+	 * derives to. newKeyPair exists so the two callers stop recomputing it, so
+	 * if the returned half were ever the wrong point every handshake would send
+	 * an ephemeral the far end cannot agree with. The two come from different
+	 * wolfCrypt paths -- Wc_ecc_make_key against Wc_ecc_make_pub_in_priv -- so
+	 * this is a cross-check and not a tautology (WOLFGUARD-AGILITY-ru33.61). */
+	derived, err := sk.publicKey(testKEX())
+	if err != nil {
+		t.Fatalf("deriving the public key from the private half: %v", err)
+	}
+	if !pub.Equals(derived) {
+		t.Errorf("newKeyPair returned %x but the private key derives to %x",
+			pub.Bytes(), derived.Bytes())
+	}
+	if pub.IsZero() {
+		t.Error("newKeyPair returned a zero public key")
 	}
 	if got := sk.Len(); got != FrozenPrivateKeySize {
 		t.Errorf("private key length = %d, want %d", got, FrozenPrivateKeySize)
 	}
 	if sk.IsZero() {
-		t.Error("newPrivateKey returned a zero key")
+		t.Error("newKeyPair returned a zero key")
 	}
 
 	pk := sk.publicKeyOrFatal(t)
@@ -51,9 +69,9 @@ func TestKeyLengthsAfterGeneration(t *testing.T) {
 // private key gives the same bytes, which fails if a length is being read from
 // uninitialised storage.
 func TestKeyRoundTripIsStable(t *testing.T) {
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
-		t.Fatalf("newPrivateKey: %v", err)
+		t.Fatalf("newKeyPair: %v", err)
 	}
 	first, second := sk.publicKeyOrFatal(t), sk.publicKeyOrFatal(t)
 	if !first.Equals(second) {

@@ -550,7 +550,7 @@ func TestIdentifierGrammarIsEnforcedAtBothSetters(t *testing.T) {
 		device := randDevice(t)
 		defer device.Close()
 
-		peerSK, err := newPrivateKey(testKEX())
+		peerSK, _, err := newKeyPair(testKEX())
 		if err != nil {
 			t.Fatalf("generating a peer identity: %v", err)
 		}

@@ -88,7 +88,7 @@ func TestSetPrivateKeyDropsSuitesTheIdentityCannotServe(t *testing.T) {
 			foreignFramed)
 	}
 
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestUAPIAcceptSuiteBeforePrivateKey(t *testing.T) {
 
 	device := keylessDevice(t)
 
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}

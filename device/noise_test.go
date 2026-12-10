@@ -16,10 +16,10 @@ import (
 )
 
 func TestCurveWrappers(t *testing.T) {
-	sk1, err := newPrivateKey(testKEX())
+	sk1, _, err := newKeyPair(testKEX())
 	assertNil(t, err)
 
-	sk2, err := newPrivateKey(testKEX())
+	sk2, _, err := newKeyPair(testKEX())
 	assertNil(t, err)
 
 	pk1 := sk1.publicKeyOrFatal(t)
@@ -40,7 +40,7 @@ func TestCurveWrappers(t *testing.T) {
 }
 
 func randDevice(t *testing.T) *Device {
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatal(err)
 	}

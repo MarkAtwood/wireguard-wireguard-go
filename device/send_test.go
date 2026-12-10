@@ -125,7 +125,7 @@ func TestMessagesAreFramedUnderTheSuiteTheyWereBuiltUnder(t *testing.T) {
 	dev := randDevice(t)
 	defer dev.Close()
 
-	remote, err := newPrivateKey(testKEX())
+	remote, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a remote key: %v", err)
 	}

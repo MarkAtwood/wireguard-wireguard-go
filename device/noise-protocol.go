@@ -404,17 +404,14 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *
 
 	// create ephemeral key
 	kex := peerSuite.KEX
-	handshake.localEphemeral, err = newPrivateKey(kex)
+	// Both halves from one generate; see newKeyPair.
+	var ephemeral NoisePublicKey
+	handshake.localEphemeral, ephemeral, err = newKeyPair(kex)
 	if err != nil {
 		return nil, nil, wire.Layout{}, err
 	}
 
 	if err := handshake.mixHash(handshake.remoteStatic.Bytes()); err != nil {
-		return nil, nil, wire.Layout{}, err
-	}
-
-	ephemeral, err := handshake.localEphemeral.publicKey(kex)
-	if err != nil {
 		return nil, nil, wire.Layout{}, err
 	}
 	msg := MessageInitiation{
@@ -771,11 +768,9 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, *suit
 	// create ephemeral key
 
 	kex := peerSuite.KEX
-	handshake.localEphemeral, err = newPrivateKey(kex)
-	if err != nil {
-		return nil, nil, wire.Layout{}, err
-	}
-	respEphemeral, err := handshake.localEphemeral.publicKey(kex)
+	// Both halves from one generate; see newKeyPair.
+	var respEphemeral NoisePublicKey
+	handshake.localEphemeral, respEphemeral, err = newKeyPair(kex)
 	if err != nil {
 		return nil, nil, wire.Layout{}, err
 	}

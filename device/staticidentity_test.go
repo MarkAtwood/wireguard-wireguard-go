@@ -178,7 +178,7 @@ func TestPeerBeforeAPrivateKeyHasNoSharedSecret(t *testing.T) {
 // as a peer's static key.
 func newTestPublicKey(tb testing.TB) NoisePublicKey {
 	tb.Helper()
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestSetPrivateKeyUnpinsPeersOnDroppedSuites(t *testing.T) {
 
 	// One set operation, in the order the bead reports: accept the suite, pin
 	// a peer to it, then install an identity that cannot serve it.
-	sk, err := newPrivateKey(testKEX())
+	sk, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating an identity: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestPrivateKeyOfAnyRegisteredLengthIsConfigurable(t *testing.T) {
 		t.Fatalf("P-384 scalar is %d bytes, expected 48", len(p384Priv))
 	}
 
-	p256Priv, err := newPrivateKey(testKEX())
+	p256Priv, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a P-256 key: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestAllZeroPrivateKeyRemovesTheIdentity(t *testing.T) {
 
 	// A real peer with a live precomputed secret, so there is something that
 	// de-keying has to tear down.
-	peerSK, err := newPrivateKey(testKEX())
+	peerSK, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a peer identity: %v", err)
 	}
@@ -489,7 +489,7 @@ func TestAllZeroPrivateKeyRemovesTheIdentity(t *testing.T) {
 	}
 
 	// And a real key can be installed again afterwards.
-	fresh, err := newPrivateKey(testKEX())
+	fresh, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a replacement identity: %v", err)
 	}
@@ -538,7 +538,7 @@ func TestSetPrivateKeyReleasesEveryHandshakeOnAnEarlyReturn(t *testing.T) {
 
 	var peers []*Peer
 	for i := 0; i < 3; i++ {
-		sk, err := newPrivateKey(testKEX())
+		sk, _, err := newKeyPair(testKEX())
 		if err != nil {
 			t.Fatalf("generating a peer identity: %v", err)
 		}
@@ -579,7 +579,7 @@ func TestSetPrivateKeyReleasesEveryHandshakeOnAnEarlyReturn(t *testing.T) {
 	}
 
 	// And the device still works afterwards: a usable key installs.
-	good, err := newPrivateKey(testKEX())
+	good, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a usable identity: %v", err)
 	}

@@ -51,11 +51,11 @@ func uapiCfg(cfg ...string) string {
 // genConfigs generates a pair of configs that connect to each other.
 // The configs use distinct, probably-usable ports.
 func genConfigs(tb testing.TB) (cfgs, endpointCfgs [2]string) {
-	key1, err := newPrivateKey(testKEX())
+	key1, _, err := newKeyPair(testKEX())
 	if err != nil {
 		tb.Errorf("unable to generate private key random bytes: %v", err)
 	}
-	key2, err := newPrivateKey(testKEX())
+	key2, _, err := newKeyPair(testKEX())
 	if err != nil {
 		tb.Errorf("unable to generate private key random bytes: %v", err)
 	}

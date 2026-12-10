@@ -200,18 +200,42 @@ func setZero(arr []byte) {
  * given name is decided by registration, not here.
  */
 
-func newPrivateKey(kex suite.KEX) (sk NoisePrivateKey, err error) {
+// newKeyPair generates an ephemeral key and returns BOTH halves.
+//
+// suite.KEX.GenerateKey returns the public key alongside the private one, and
+// this used to discard it -- after which both callers recomputed it through
+// kex.PublicKey on the next line but one. For P-256 that is
+// Wc_ecc_import_private_key_ex, Wc_ecc_make_pub_in_priv and
+// Wc_ecc_export_x963_ex: a full scalar multiplication repeating one
+// Wc_ecc_make_key had just performed. Measured at about 10.8 microseconds,
+// 4948 bytes and 3 allocations thrown away per ephemeral, a ~55% surcharge on
+// generating the key at all, and it scales with the curve -- P-384 is a
+// registered key exchange (WOLFGUARD-AGILITY-ru33.61).
+//
+// The responder side is the one that matters: CreateMessageResponse runs for
+// every initiation that gets past mac1, the rate limiter and the Noise
+// checks, so a flood of valid-looking initiations paid this per response.
+//
+// Upstream has the two-step shape because curve25519 offers no combined
+// generate. This fork defined a KEX interface that does return both.
+//
+// NoisePrivateKey.publicKey stays, for the configured static key, where no
+// GenerateKey ran.
+func newKeyPair(kex suite.KEX) (sk NoisePrivateKey, pk NoisePublicKey, err error) {
 	if kex == nil {
-		return sk, errNoSuite
+		return sk, pk, errNoSuite
 	}
-	priv, _, err := kex.GenerateKey()
+	priv, pub, err := kex.GenerateKey()
 	if err != nil {
-		return sk, fmt.Errorf("generating a private key: %w", err)
+		return sk, pk, fmt.Errorf("generating a private key: %w", err)
 	}
 	if err := sk.SetBytes(priv); err != nil {
-		return sk, err
+		return sk, pk, err
 	}
-	return sk, nil
+	if err := pk.SetBytes(pub); err != nil {
+		return sk, pk, fmt.Errorf("the key exchange returned an unusable public key: %w", err)
+	}
+	return sk, pk, nil
 }
 
 func (sk *NoisePrivateKey) publicKey(kex suite.KEX) (pk NoisePublicKey, err error) {

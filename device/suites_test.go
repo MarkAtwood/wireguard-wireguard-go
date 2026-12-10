@@ -794,7 +794,7 @@ func TestResponseResolutionChecksTheResolvedSuitesLength(t *testing.T) {
 
 	// A peer with a handshake running the deployed suite, registered in the
 	// index table so a response can resolve to it.
-	peerSK, err := newPrivateKey(testKEX())
+	peerSK, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a peer identity: %v", err)
 	}
@@ -850,7 +850,7 @@ func TestSetSuiteRefusesAnUnacceptedSuite(t *testing.T) {
 	device := randDevice(t)
 	defer device.Close()
 
-	peerSK, err := newPrivateKey(testKEX())
+	peerSK, _, err := newKeyPair(testKEX())
 	if err != nil {
 		t.Fatalf("generating a peer identity: %v", err)
 	}
@@ -930,7 +930,7 @@ func TestUnacceptSuiteAgainstConcurrentSetSuite(t *testing.T) {
 			device.Close()
 			t.Fatalf("accepting a second suite: %v", err)
 		}
-		peerSK, err := newPrivateKey(testKEX())
+		peerSK, _, err := newKeyPair(testKEX())
 		if err != nil {
 			device.Close()
 			t.Fatalf("generating a peer identity: %v", err)
