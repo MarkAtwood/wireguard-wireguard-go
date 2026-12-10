@@ -151,8 +151,8 @@ func (k X25519) GenerateKey() (priv, pub []byte, err error) {
 	return priv, pub, nil
 }
 
-// clampedPrivate returns the RFC 7748 clamping of a 32 byte scalar: the low
-// three bits cleared, bit 255 cleared and bit 254 set.
+// clampPrivate writes the RFC 7748 clamping of a 32 byte scalar into dst: the
+// low three bits cleared, bit 255 cleared and bit 254 set.
 //
 // This is not optional and it is not a nicety. wolfCrypt REFUSES an unclamped
 // scalar: curve25519_make_pub_ex calls curve25519_priv_clamp_check and returns
@@ -167,13 +167,18 @@ func (k X25519) GenerateKey() (priv, pub []byte, err error) {
 // idempotent, so doing it per use rather than once at configuration gives the
 // same scalar.
 //
-// The copy matters: the caller's key is not modified.
-func clampedPrivate(priv []byte) []byte {
-	out := make([]byte, x25519KeySize)
-	copy(out, priv)
-	out[0] &= 248
-	out[31] = (out[31] & 127) | 64
-	return out
+// The copy matters: the caller's key is not modified. dst is caller-owned so
+// that the caller can wipe it, which is why this writes into a destination
+// rather than returning a fresh slice. It did return one, and both callers
+// passed it INLINE, so the clamped scalar -- the private key itself, not a
+// derived secret -- became unreachable the instant wolfCrypt returned, around
+// four to five unwiped copies per handshake. For the ephemeral scalars their
+// short lifetime IS the forward-secrecy premise, so leaving copies of them on
+// the heap is the one thing this type must not do.
+func clampPrivate(dst *[x25519KeySize]byte, priv []byte) {
+	copy(dst[:], priv)
+	dst[0] &= 248
+	dst[31] = (dst[31] & 127) | 64
 }
 
 func (X25519) PublicKey(priv []byte) ([]byte, error) {
@@ -181,8 +186,12 @@ func (X25519) PublicKey(priv []byte) ([]byte, error) {
 		return nil, fmt.Errorf("private key is %d bytes, need %d: %w",
 			len(priv), x25519KeySize, ErrKeySize)
 	}
+	var scalar [x25519KeySize]byte
+	defer wcadapt.Zero(scalar[:])
+	clampPrivate(&scalar, priv)
+
 	pub := make([]byte, x25519KeySize)
-	if ret := wolfSSL.Wc_curve25519_make_pub(pub, clampedPrivate(priv)); ret != 0 {
+	if ret := wolfSSL.Wc_curve25519_make_pub(pub, scalar[:]); ret != 0 {
 		return nil, wcErr("Wc_curve25519_make_pub", ret)
 	}
 	return pub, nil
@@ -214,7 +223,11 @@ func (X25519) SharedSecret(priv, peerPub []byte) ([]byte, error) {
 	}
 	defer wolfSSL.Wc_curve25519_free(&pubKey)
 
-	if ret := wolfSSL.Wc_curve25519_import_private(clampedPrivate(priv), &privKey); ret != 0 {
+	var scalar [x25519KeySize]byte
+	defer wcadapt.Zero(scalar[:])
+	clampPrivate(&scalar, priv)
+
+	if ret := wolfSSL.Wc_curve25519_import_private(scalar[:], &privKey); ret != 0 {
 		return nil, wcErr("Wc_curve25519_import_private", ret)
 	}
 	if ret := wolfSSL.Wc_curve25519_import_public(peerPub, &pubKey); ret != 0 {
@@ -235,6 +248,15 @@ func (X25519) SharedSecret(priv, peerPub []byte) ([]byte, error) {
 }
 
 /* ---------- BLAKE2s ---------- */
+
+// zeroBlake2s wipes a BLAKE2s context in place, for a local one that can be
+// deferred at the site that owns it rather than assigned at a method's end.
+//
+// The assignment is a complete wipe and not a shallow one: wolfssl/wolfcrypt/
+// blake2.h declares Blake2s as { blake2s_state S[1]; word32 digestSz; } and
+// blake2s_state as h[8]/t[2]/f[2], buf[128], buflen and last_node, with no
+// pointers, so there is nothing behind the struct to miss.
+func zeroBlake2s(st *wolfSSL.Blake2s) { *st = wolfSSL.Blake2s{} }
 
 // blake2sHash adapts wolfCrypt's BLAKE2s to hash.Hash, streaming.
 //
@@ -418,6 +440,7 @@ func NewBLAKE2sHMAC(key []byte) (hash.Hash, error) {
 		// a wrong answer rather than an error if it ever is reached.
 		var sum [blake2sHashSize]byte
 		var st wolfSSL.Blake2s
+		defer zeroBlake2s(&st)
 		if ret := wolfSSL.Wc_InitBlake2s(&st, blake2sHashSize); ret != 0 {
 			return nil, wcErr("Wc_InitBlake2s", ret)
 		}
@@ -499,12 +522,14 @@ func (h *blake2sHMAC) Sum(b []byte) []byte {
 	var inner [blake2sHashSize]byte
 	defer wcadapt.Zero(inner[:])
 	innerState := h.state
+	defer zeroBlake2s(&innerState)
 	if ret := wolfSSL.Wc_Blake2sFinal(&innerState, inner[:], blake2sHashSize); ret != 0 {
 		h.err = wcErr("Wc_Blake2sFinal", ret)
 		return append(b, out...)
 	}
 
 	var st wolfSSL.Blake2s
+	defer zeroBlake2s(&st)
 	if ret := wolfSSL.Wc_InitBlake2s(&st, blake2sHashSize); ret != 0 {
 		h.err = wcErr("Wc_InitBlake2s", ret)
 		return append(b, out...)
@@ -537,8 +562,13 @@ func (h *blake2sHMAC) Err() error { return h.err }
 // Close zeroes the block-sized key, which is the one buffer in this type that
 // OUTLIVES a Sum.
 //
-// Everything else here is scratch and already zeroed on the way out: both pads
-// by defer, the inner digest, and the long-key digest. The key persisted, and
+// Everything else here is scratch and zeroed on the way out by a defer at the
+// site that owns it: both pads, the inner digest, the long-key digest, and all
+// three BLAKE2s contexts -- the long-key one in the constructor and both of
+// Sum's. The contexts were the gap. On Sum's error path the outer one holds
+// `key ^ 0x5c` verbatim, from which the HMAC key is recovered by XOR, and
+// unlike h.state neither has an owner that Close could reach. The key
+// persisted, and
 // without a Close device.closeHash found no io.Closer and did nothing, so a
 // 64-byte array holding the HKDF pseudorandom key was simply dropped on the
 // heap. suitewolf's hmacHash has zeroed its owned key since jd8h.1; this is

@@ -787,3 +787,38 @@ func TestBLAKE2sHMACClose(t *testing.T) {
 		t.Error("blake2sHMAC no longer implements io.Closer, so closeHash would stop releasing it")
 	}
 }
+
+// TestTheCallersPrivateKeyIsNotModified pins the half of clampPrivate's
+// contract that nothing asserted: it clamps a COPY.
+//
+// Both X25519 entry points take the caller's key by slice, and what the suite
+// hands them is the device's configured private key, so clamping in place
+// would rewrite that key underneath its owner. TestAnUnclampedPrivateKeyIs-
+// Accepted cannot catch it: it compares two shared secrets computed from the
+// same slice, which agree either way.
+//
+// The oracle's key is unclamped in both of the bits clamping touches, so an
+// in-place clamp is visible in byte 0 and byte 31.
+func TestTheCallersPrivateKeyIsNotModified(t *testing.T) {
+	var k X25519
+
+	priv := unhex(t, katAlicePriv)
+	if priv[0]&7 == 0 && priv[31]&192 == 64 {
+		t.Fatal("the oracle's key is already clamped, so this test proves nothing")
+	}
+	before := bytes.Clone(priv)
+
+	if _, err := k.PublicKey(priv); err != nil {
+		t.Fatalf("PublicKey: %v", err)
+	}
+	if !bytes.Equal(priv, before) {
+		t.Errorf("PublicKey clamped the caller's key in place\n got %x\nwant %x", priv, before)
+	}
+
+	if _, err := k.SharedSecret(priv, unhex(t, katBobPub)); err != nil {
+		t.Fatalf("SharedSecret: %v", err)
+	}
+	if !bytes.Equal(priv, before) {
+		t.Errorf("SharedSecret clamped the caller's key in place\n got %x\nwant %x", priv, before)
+	}
+}
