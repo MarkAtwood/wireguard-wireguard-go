@@ -331,12 +331,14 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 		/* An unpinned peer falls back to this device's local suite, which this
 		 * loop cannot have dropped: publicKey was derived from its key
 		 * exchange above, so staticIdentityUsableWith agrees about it. */
+		var unpinned []*Peer
 		for _, peer := range device.peers.keyMap {
 			peer.suiteMu.Lock()
 			if pinned := peer.suite; pinned != nil {
 				if _, gone := dropping[string(pinned.Name())]; gone {
 					peer.suite = nil
 					peer.layout = wire.Layout{}
+					unpinned = append(unpinned, peer)
 					device.log.Errorf("%v - its pinned suite %q cannot serve this device's identity, unpinning it; it now uses this device's local suite",
 						peer, pinned.Name())
 				}
@@ -358,6 +360,13 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 			device.releaseSizes(c.layout, name)
 		}
 		device.suites.Unlock()
+
+		/* The mac2 state is the departed suite's, so it goes with the pin.
+		 * Taken after the suite locks are released, the generator having its
+		 * own. */
+		for _, peer := range unpinned {
+			peer.cookieGenerator.ResetForSuiteChange()
+		}
 	}
 
 	/* Static-static DH pre-computations.

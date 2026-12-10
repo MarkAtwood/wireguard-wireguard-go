@@ -376,7 +376,16 @@ func (device *Device) RoutineHandshake(id int) {
 				elemSuite, elemLayout, ok = device.suiteForResponsePacket(elem.packet)
 			}
 			if !ok {
-				device.log.Errorf("Could not resolve the suite of a %d byte handshake message", len(elem.packet))
+				/* Verbosef, not Errorf. This is reached before the rate
+				 * limiter and before CheckMAC1, so an off-path sender needs
+				 * no key material and no valid MAC to produce it: datagrams
+				 * of an accepted length whose name tail matches nothing, or
+				 * a response carrying an unknown index, each yield one line.
+				 * Errorf is unconditional in every deployment, so that was a
+				 * log an unauthenticated sender could pace. Every other
+				 * packet rejection in this function is Verbosef, including
+				 * the invalid-mac1 line immediately below. */
+				device.log.Verbosef("Could not resolve the suite of a %d byte handshake message", len(elem.packet))
 				goto skip
 			}
 

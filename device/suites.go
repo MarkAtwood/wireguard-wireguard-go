@@ -441,12 +441,16 @@ func (device *Device) ReplaceSuites() {
 
 	for _, peer := range device.peers.keyMap {
 		peer.suiteMu.Lock()
-		if peer.suite != nil {
+		unpinned := peer.suite != nil
+		if unpinned {
 			device.log.Verbosef("UAPI: %v - unpinning %q, the accept set is being replaced", peer, peer.suite.Name())
 			peer.suite = nil
 			peer.layout = wire.Layout{}
 		}
 		peer.suiteMu.Unlock()
+		if unpinned {
+			peer.cookieGenerator.ResetForSuiteChange()
+		}
 	}
 
 	device.suites.Lock()
@@ -936,11 +940,21 @@ func (peer *Peer) SetSuite(s *suite.Suite) error {
 	}
 
 	peer.suiteMu.Lock()
+	changed := peer.suite != s
 	peer.suite = s
 	peer.layout = layout
 	peer.suiteMu.Unlock()
 
 	peer.handshake.precomputedStaticStatic = ss
+
+	/* The mac2 state belongs to the suite being left: the cached cookie is
+	 * the old suite's MAC width and lastMAC1 is the mac1 of a message framed
+	 * under it. Both would produce a syntactically valid wrong answer rather
+	 * than an error. Taken after the suite lock is released, because the
+	 * generator has its own. */
+	if changed {
+		peer.cookieGenerator.ResetForSuiteChange()
+	}
 	return nil
 }
 

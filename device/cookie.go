@@ -413,7 +413,44 @@ func (st *CookieGenerator) Init(pk NoisePublicKey) {
 	defer st.Unlock()
 
 	st.keyCache.reset(pk)
+	st.resetMAC2Locked()
+}
+
+// ResetForSuiteChange discards the mac2 state that belongs to the suite the
+// peer has just left.
+//
+// Everything in mac2 is suite-scoped even though the keys beside it are
+// cached per suite: the cookie is the previous suite's MAC width, and
+// lastMAC1 is the mac1 of a message framed under the previous suite.
+//
+// Carried across a change, both produce a syntactically valid wrong answer
+// rather than an error. AddMacs would key mac2 with the old suite's cookie and
+// ask for the new suite's width -- HMAC and keyed BLAKE2s both take arbitrary
+// key lengths, so it succeeds -- and the responder, computing the cookie under
+// the new suite, rejects it, dropping the handshake under load. ConsumeReply
+// would pass the old suite's mac1 as the AEAD's additional data, so a genuine
+// cookie reply fails to decrypt.
+//
+// It self-heals in a round trip, which is why this is a lost handshake per
+// suite change under load rather than a lasting failure. Clearing it costs
+// nothing: a fresh cookie is requested when one is needed.
+func (st *CookieGenerator) ResetForSuiteChange() {
+	st.Lock()
+	defer st.Unlock()
+	st.resetMAC2Locked()
+}
+
+// resetMAC2Locked clears every suite-scoped mac2 field. Must be called with
+// st held for writing.
+//
+// Init used to clear only cookieSet, which left hasLastMAC1 true and
+// lastMAC1 populated, so after SetPrivateKey a mac1 from the previous
+// identity was still the additional data until the next AddMacs.
+func (st *CookieGenerator) resetMAC2Locked() {
+	st.mac2.cookie = nil
 	st.mac2.cookieSet = time.Time{}
+	st.mac2.hasLastMAC1 = false
+	st.mac2.lastMAC1 = nil
 }
 
 // keys returns the keys for s, deriving them the first time s is seen. It locks

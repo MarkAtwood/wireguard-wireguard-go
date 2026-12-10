@@ -6,8 +6,10 @@
 package device
 
 import (
+	"bytes"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/wire"
@@ -425,6 +427,103 @@ func TestCookieReplyIsFramedAndSealedBySuite(t *testing.T) {
 		}
 		if !generator.ConsumeReply(a, reply) {
 			t.Error("the same reply did not open under its own suite either, so the check above proves nothing")
+		}
+	})
+}
+
+// TestCookieStateIsClearedOnASuiteChange covers the mac2 state that belongs to
+// the suite a peer has just left.
+//
+// The keys beside it are cached per suite, but the cookie and lastMAC1 were
+// single values shared across every suite the generator ever used. Carried
+// across a change, each produces a syntactically valid wrong answer rather
+// than an error: AddMacs keys mac2 with the previous suite's cookie and asks
+// for the new suite's width, which HMAC and keyed BLAKE2s both accept, and
+// ConsumeReply passes the previous suite's mac1 as the AEAD's additional data.
+func TestCookieStateIsClearedOnASuiteChange(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	second, err := device.AcceptSuite([]byte(sha384SuiteName))
+	if err != nil {
+		t.Fatalf("accepting a second suite: %v", err)
+	}
+
+	peerSK, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a peer identity: %v", err)
+	}
+	peer, err := device.NewPeer(peerSK.publicKeyOrFatal(t))
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+
+	// Plant the state a completed cookie exchange would have left.
+	plant := func() {
+		peer.cookieGenerator.Lock()
+		peer.cookieGenerator.mac2.cookie = bytes.Repeat([]byte{0xAB}, 32)
+		peer.cookieGenerator.mac2.cookieSet = time.Now()
+		peer.cookieGenerator.mac2.hasLastMAC1 = true
+		peer.cookieGenerator.mac2.lastMAC1 = bytes.Repeat([]byte{0xCD}, 32)
+		peer.cookieGenerator.Unlock()
+	}
+	stale := func(t *testing.T, what string) {
+		t.Helper()
+		peer.cookieGenerator.RLock()
+		defer peer.cookieGenerator.RUnlock()
+		if peer.cookieGenerator.mac2.cookie != nil {
+			t.Errorf("%s: the previous suite's cookie survived", what)
+		}
+		if !peer.cookieGenerator.mac2.cookieSet.IsZero() {
+			t.Errorf("%s: cookieSet survived, so the stale cookie would still be considered fresh", what)
+		}
+		if peer.cookieGenerator.mac2.hasLastMAC1 || peer.cookieGenerator.mac2.lastMAC1 != nil {
+			t.Errorf("%s: the previous suite's mac1 survived as the reply's additional data", what)
+		}
+	}
+
+	t.Run("SetSuite clears it", func(t *testing.T) {
+		plant()
+		if err := peer.SetSuite(second); err != nil {
+			t.Fatalf("SetSuite: %v", err)
+		}
+		stale(t, "after SetSuite")
+	})
+
+	t.Run("Init clears it, so a re-key does not keep the old identity's mac1", func(t *testing.T) {
+		plant()
+		peer.cookieGenerator.Init(peerSK.publicKeyOrFatal(t))
+		stale(t, "after Init")
+	})
+
+	t.Run("ReplaceSuites clears it when it unpins", func(t *testing.T) {
+		if err := peer.SetSuite(second); err != nil {
+			t.Fatalf("SetSuite: %v", err)
+		}
+		plant()
+		device.ReplaceSuites()
+		stale(t, "after ReplaceSuites")
+	})
+
+	t.Run("setting the same suite again leaves a live cookie alone", func(t *testing.T) {
+		// The reset is for a CHANGE. Discarding a valid cookie on every
+		// re-apply of the same configuration would cost a round trip under
+		// load for no reason.
+		if err := peer.SetSuite(second); err != nil {
+			t.Fatalf("accepting: %v", err)
+		}
+		if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+			t.Fatalf("re-accepting: %v", err)
+		}
+		plant()
+		if err := peer.SetSuite(second); err != nil {
+			t.Fatalf("SetSuite with the same suite: %v", err)
+		}
+		peer.cookieGenerator.RLock()
+		kept := peer.cookieGenerator.mac2.cookie != nil
+		peer.cookieGenerator.RUnlock()
+		if !kept {
+			t.Error("re-pinning the same suite discarded a live cookie")
 		}
 	})
 }
