@@ -561,7 +561,19 @@ func NewSHA384() hash.Hash {
 	return new(sha384Hash)
 }
 
+// Write buffers the input, which this type hashes in one shot at Sum.
+//
+// The error check is the one sha256Hash.Write has, and for the same reason: a
+// Write that reports success for bytes it will never hash is the jd8h.15
+// shape. After Close, Sum short-circuits on h.err and returns zeros, so
+// without this the caller is told its input was taken and then handed a zero
+// digest. Appending would also re-populate the buffer Close deliberately nils,
+// so a closed hash would start re-accumulating the plaintext it was closed to
+// drop.
 func (h *sha384Hash) Write(p []byte) (int, error) {
+	if h.err != nil {
+		return 0, h.err
+	}
 	h.buf = append(h.buf, p...)
 	return len(p), nil
 }

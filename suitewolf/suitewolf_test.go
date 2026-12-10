@@ -1085,30 +1085,34 @@ func TestP256RejectsBadPeerPoints(t *testing.T) {
 // The message is written before Close so that a revived context would produce
 // a digest of real data rather than of nothing: an all-zero Sum is the
 // observable that distinguishes a latched hash from a working one.
-func TestResetDoesNotReviveAClosedHash(t *testing.T) {
-	key := []byte("a key long enough to be a key")
+// allHashTypes is every hash type this package hands out, for the tests that
+// have to cover all of them rather than whichever one the bug was found in.
+// Three of the four have diverged from the rest at least once: on Reset
+// reviving a closed context, and on Write after Close.
+var allHashTypes = []struct {
+	name string
+	make func(t *testing.T) hash.Hash
+}{
+	{"sha256", func(*testing.T) hash.Hash { return NewSHA256() }},
+	{"sha384", func(*testing.T) hash.Hash { return NewSHA384() }},
+	{"hmac-sha256", func(t *testing.T) hash.Hash {
+		h, err := newHMAC(wolfSSL.WC_SHA256, sha256Size)([]byte("a key long enough to be a key"))
+		if err != nil {
+			t.Fatalf("newHMAC sha256: %v", err)
+		}
+		return h
+	}},
+	{"hmac-sha384", func(t *testing.T) hash.Hash {
+		h, err := newHMAC(wolfSSL.WC_SHA384, sha384Size)([]byte("a key long enough to be a key"))
+		if err != nil {
+			t.Fatalf("newHMAC sha384: %v", err)
+		}
+		return h
+	}},
+}
 
-	for _, tc := range []struct {
-		name string
-		make func(t *testing.T) hash.Hash
-	}{
-		{"sha256", func(*testing.T) hash.Hash { return NewSHA256() }},
-		{"sha384", func(*testing.T) hash.Hash { return NewSHA384() }},
-		{"hmac-sha256", func(t *testing.T) hash.Hash {
-			h, err := newHMAC(wolfSSL.WC_SHA256, sha256Size)(key)
-			if err != nil {
-				t.Fatalf("newHMAC sha256: %v", err)
-			}
-			return h
-		}},
-		{"hmac-sha384", func(t *testing.T) hash.Hash {
-			h, err := newHMAC(wolfSSL.WC_SHA384, sha384Size)(key)
-			if err != nil {
-				t.Fatalf("newHMAC sha384: %v", err)
-			}
-			return h
-		}},
-	} {
+func TestResetDoesNotReviveAClosedHash(t *testing.T) {
+	for _, tc := range allHashTypes {
 		t.Run(tc.name, func(t *testing.T) {
 			h := tc.make(t)
 			if _, err := h.Write([]byte("a message worth a real digest")); err != nil {
@@ -1150,6 +1154,47 @@ func TestResetDoesNotReviveAClosedHash(t *testing.T) {
 			}
 			if got := eh.Err(); !errors.Is(got, ErrClosed) {
 				t.Fatalf("after Close+Reset+Sum Err() = %v, want ErrClosed", got)
+			}
+		})
+	}
+}
+
+// TestWriteAfterCloseIsRefused covers every hash type, for the reason
+// allHashTypes exists: these four disagreed about this sequence.
+//
+// sha384Hash.Write did not consult h.err, so after Close it returned
+// (len(p), nil) -- the input reported as accepted -- while Sum short-circuited
+// on the latched error and returned zeros. sha256Hash.Write refused the
+// identical sequence. It fails closed either way, because mixHash checks both
+// the Write error and suite.HashErr, but a Write that reports success for
+// bytes it will never hash is the jd8h.15 shape, and appending to h.buf also
+// re-populates the buffer Close deliberately nils.
+func TestWriteAfterCloseIsRefused(t *testing.T) {
+	for _, tc := range allHashTypes {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.make(t)
+			c, ok := h.(io.Closer)
+			if !ok {
+				t.Fatal("type does not implement io.Closer, so device.closeHash would not release it")
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			n, err := h.Write([]byte("bytes that will never be hashed"))
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("Write after Close returned (%d, %v), want (0, ErrClosed)", n, err)
+			}
+			if n != 0 {
+				t.Errorf("Write after Close reported %d bytes accepted, want 0", n)
+			}
+
+			// A caller that ignores the Write error must still not be handed a
+			// digest that looks real.
+			for i, b := range h.Sum(nil) {
+				if b != 0 {
+					t.Fatalf("Sum byte %d is %#x after Close, want 0", i, b)
+				}
 			}
 		})
 	}
