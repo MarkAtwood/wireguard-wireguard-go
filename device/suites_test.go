@@ -1035,3 +1035,98 @@ func TestUnacceptSuiteExcludesSetSuite(t *testing.T) {
 		t.Error("UnacceptSuite returned nil but the suite is still accepted")
 	}
 }
+
+// TestAcceptRefusesTheNamelessPairsBoundary covers the two accept() refusals
+// that keep the nameless pair a closed set.
+//
+// Package-wide coverage profiles under both tag sets showed neither reached by
+// any test: suites.go's errNamelessNotFrozen and errSuiteLengthCollision both
+// counted 0, while errNamedLooksNameless is covered by
+// TestNamelessCollisionGuardIsSymmetric above. A refactor could have deleted
+// either and the suite stayed green (WOLFGUARD-AGILITY-ru33.80).
+//
+// They are reachable by configuration, through the same accept() every
+// accept_suite line takes, so this is a coverage gap and not dead code.
+//
+// errNamelessNotFrozen is what stops a third nameless suite being admitted,
+// which this file's own commentary calls a design error rather than a
+// configuration choice: anything without a leading colon is resolved by
+// length, so admitting an arbitrary one rebuilds the routing table the named
+// design removes. errSuiteLengthCollision is the original length-collision
+// refusal, the half jd8h.5 and mxp3.28 did not touch.
+func TestAcceptRefusesTheNamelessPairsBoundary(t *testing.T) {
+	// A fresh registry resolves from the globally registered backends, so they
+	// have to be installed before one is built.
+	registerWolfForTest()
+
+	accept := func(t *testing.T, d *Device, s *suite.Suite) error {
+		t.Helper()
+		d.suites.Lock()
+		defer d.suites.Unlock()
+		_, err := d.accept(s)
+		return err
+	}
+
+	t.Run("a nameless suite that is not one of the two frozen names", func(t *testing.T) {
+		reg := suite.NewRegistry()
+		rogue, err := reg.AcceptLegacy([]byte("NotAFrozenName"), suitewolf.NameP256,
+			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
+		if err != nil {
+			t.Fatalf("building a nameless suite with an unfrozen name: %v", err)
+		}
+		if carriesWireName(string(rogue.Name())) {
+			t.Fatalf("%q carries a wire name, so it would take the named branch and this proves nothing", rogue.Name())
+		}
+
+		d := randDevice(t)
+		defer d.Close()
+		d.ReplaceSuites()
+		if err := accept(t, d, rogue); !errors.Is(err, errNamelessNotFrozen) {
+			t.Errorf("accept(%q) error = %v, want errNamelessNotFrozen", rogue.Name(), err)
+		}
+	})
+
+	t.Run("two nameless suites framing the same initiation length", func(t *testing.T) {
+		/* The stock handshake name with the DEPLOYED suite's primitives. It
+		 * is nameless, like the deployed name, and frames the same length
+		 * because the primitives are the same -- so accepting both must be
+		 * refused however they are ordered. */
+		reg := suite.NewRegistry()
+		twin, err := reg.AcceptLegacy([]byte(StockHandshakeName), suitewolf.NameP256,
+			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
+		if err != nil {
+			t.Fatalf("building the twin suite: %v", err)
+		}
+		if carriesWireName(string(twin.Name())) {
+			t.Fatalf("%q carries a wire name, so it would take the named branch", twin.Name())
+		}
+
+		d := randDevice(t)
+		defer d.Close()
+		legacy, ok := d.acceptedSuite(LegacyHandshakeName)
+		if !ok {
+			t.Fatal("a fresh device does not accept the deployed suite")
+		}
+
+		// Sanity: the two must really collide, or the refusal proves nothing.
+		legacyLayout, err := wire.LayoutFor(legacy)
+		if err != nil {
+			t.Fatalf("layout for the deployed suite: %v", err)
+		}
+		twinLayout, err := wire.LayoutFor(twin)
+		if err != nil {
+			t.Fatalf("layout for the twin suite: %v", err)
+		}
+		a := framedInitiationSize(legacyLayout, LegacyHandshakeName)
+		b := framedInitiationSize(twinLayout, StockHandshakeName)
+		if a != b {
+			t.Fatalf("%q frames %d bytes and %q frames %d; no collision to test",
+				LegacyHandshakeName, a, StockHandshakeName, b)
+		}
+
+		if err := accept(t, d, twin); !errors.Is(err, errSuiteLengthCollision) {
+			t.Errorf("accept(%q) alongside %q error = %v, want errSuiteLengthCollision",
+				StockHandshakeName, LegacyHandshakeName, err)
+		}
+	})
+}
