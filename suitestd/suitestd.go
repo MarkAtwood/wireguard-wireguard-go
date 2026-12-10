@@ -3,9 +3,15 @@
 //
 // It is the non-FIPS backend: it proves the mechanism, it needs no cgo, and it
 // is what the pure-Go tests use. A FIPS build imports suitewolf instead and
-// does not import this package, so the non-approved algorithms it carries,
-// X25519, BLAKE2s, ChaCha20-Poly1305 and AES-128, are not in that binary at
-// all. An unregistered name is then unreachable rather than merely refused.
+// does not import this package, so the algorithms a FIPS build must not carry,
+// X25519, BLAKE2s and ChaCha20-Poly1305, are not in that binary at all. An
+// unregistered name is then unreachable rather than merely refused.
+//
+// AES-128-GCM is registered here too, but for a different reason: it IS
+// approved, FIPS 197 for the cipher and SP 800-38D for the mode. It is below
+// this fork's key-strength floor, which is why no suite names it on either
+// backend -- suite's "weaker aes" case asserts exactly that, ErrUnknownAEAD
+// rather than a FIPS objection.
 //
 // Registration is explicit, for the same reason it is in suitewolf: a package
 // whose import silently decided which cryptography a program used would be a
