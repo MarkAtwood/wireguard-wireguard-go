@@ -853,8 +853,22 @@ func (peer *Peer) BeginSymmetricSession() error {
 	if keypair.receive, err = peerSuite.NewAEAD(recvKey); err != nil {
 		return fmt.Errorf("constructing the transport receive cipher: %w", err)
 	}
+	/* BOTH directions, because each is sliced against a stack array in its own
+	 * data-path worker and the receive side is the one whose failure is the
+	 * panic this guard exists to prevent: RoutineDecryption slices
+	 * nonce[:aead.NonceSize()] out of a MaxTransportNonceSize array with no
+	 * recover, so an oversized nonce there kills the process rather than
+	 * dropping a packet.
+	 *
+	 * Checking send alone did imply receive for every backend in this tree,
+	 * since both come from the same NewAEAD with same-length keys, but that is
+	 * a property of the backends rather than of this code, and nothing at this
+	 * call site said so. */
 	if err := checkTransportAEAD(peerSuite.Name(), keypair.send); err != nil {
-		return err
+		return fmt.Errorf("transport send cipher: %w", err)
+	}
+	if err := checkTransportAEAD(peerSuite.Name(), keypair.receive); err != nil {
+		return fmt.Errorf("transport receive cipher: %w", err)
 	}
 
 	keypair.created = time.Now()
