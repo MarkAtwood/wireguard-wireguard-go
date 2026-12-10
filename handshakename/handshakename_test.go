@@ -137,6 +137,46 @@ func TestParseRejects(t *testing.T) {
 	}
 }
 
+// TestFieldCountErrorReportsOneScale pins both numbers in the field-count
+// message to separators BETWEEN primitives.
+//
+// The found count used to include the lead at raw[0] while 'want' did not, so
+// for the commonest malformation -- a name with one primitive missing -- the
+// message read "found 2 separators, want 2" while rejecting the name. That
+// tells an operator the parser is broken rather than the name, and this
+// message is the only thing they get when a peer's name is refused.
+//
+// Asserted on the text because errors.Is cannot see it: TestParseRejects
+// already covers the sentinel for these same inputs.
+func TestFieldCountErrorReportsOneScale(t *testing.T) {
+	// want is counted by hand: the colons in in, less the lead. A name
+	// carrying three primitives has two separators between them.
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: ":a:bcd", want: "found 1 separators between primitives, want 2"},
+		{in: ":ab:cd", want: "found 1 separators between primitives, want 2"},
+		{in: ":P-256:HKDF-SHA-256", want: "found 1 separators between primitives, want 2"},
+		// The scan stops at the separator that proves the name has too many,
+		// so these report a lower bound rather than a miscount.
+		{in: ":a:b:c:d", want: "found at least 3 separators between primitives, want 2"},
+		{in: ":a:b:c:d:e", want: "found at least 3 separators between primitives, want 2"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			_, err := Parse([]byte(tt.in))
+			if !errors.Is(err, ErrFieldCount) {
+				t.Fatalf("Parse(%q) error = %v, want %v", tt.in, err, ErrFieldCount)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Parse(%q) error = %q, want it to contain %q", tt.in, err, tt.want)
+			}
+		})
+	}
+}
+
 // TestParseAcceptsExactlyTheCap pins the boundary, since an off-by-one in the
 // cap is the kind of thing that only shows up against a hostile peer.
 func TestParseAcceptsExactlyTheCap(t *testing.T) {

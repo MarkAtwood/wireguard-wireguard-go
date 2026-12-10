@@ -122,9 +122,13 @@ func Parse(raw []byte) (Name, error) {
 	}
 
 	var (
-		n      Name
-		field  int
-		start  = 1
+		n     Name
+		field int
+		start = 1
+		// colons counts separators BETWEEN primitives, which is the quantity
+		// both field-count errors report and compare against fields-1. The
+		// lead at raw[0] is not one of them, so counting it would put the two
+		// numbers in those messages on different scales.
 		colons = 0
 	)
 	for i := 1; i < len(raw); i++ {
@@ -132,7 +136,10 @@ func Parse(raw []byte) (Name, error) {
 		case c == Lead:
 			colons++
 			if field >= fields-1 {
-				return Name{}, fmt.Errorf("found %d separators, want %d: %w", colons+1, fields-1, ErrFieldCount)
+				// 'at least', because the scan stops here rather than
+				// counting the separators in the rest of the name.
+				return Name{}, fmt.Errorf("found at least %d separators between primitives, want %d: %w",
+					colons, fields-1, ErrFieldCount)
 			}
 			if i == start {
 				return Name{}, fmt.Errorf("primitive %d is empty: %w", field, ErrEmptyField)
@@ -146,7 +153,8 @@ func Parse(raw []byte) (Name, error) {
 	}
 
 	if field != fields-1 {
-		return Name{}, fmt.Errorf("found %d separators, want %d: %w", field+1, fields-1, ErrFieldCount)
+		return Name{}, fmt.Errorf("found %d separators between primitives, want %d: %w",
+			colons, fields-1, ErrFieldCount)
 	}
 	if start == len(raw) {
 		return Name{}, fmt.Errorf("primitive %d is empty: %w", field, ErrEmptyField)
