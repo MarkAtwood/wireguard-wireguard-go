@@ -384,6 +384,20 @@ func (h *blake2sHash) Close() error {
 	if h.err == ErrClosed {
 		return nil
 	}
+	/* h.keyed too. It is this type's owned copy of the caller's key, and
+	 * NewBLAKE2s128MAC is the stock suite's NewMAC -- so device/cookie.go
+	 * reaches it through suiteMAC with three keys, one of which is the
+	 * responder's rotating cookie secret. CheckMAC2 and CreateReply each run
+	 * it once per datagram while the device is under load, so every
+	 * unauthenticated packet that reaches CheckMAC2 used to leave a 32-byte
+	 * copy of the live secret on the heap for the collector.
+	 *
+	 * This was the third field of this shape and the last: mxp3.33 zeroed
+	 * blake2sHMAC.key and jd8h.1 zeroed suitewolf hmacHash.key, and both
+	 * missed this one. With it, "every owned key is zeroed on Close" is a
+	 * property of this file rather than a near-property
+	 * (WOLFGUARD-AGILITY-ru33.8). */
+	wcadapt.Zero(h.keyed)
 	h.state = wolfSSL.Blake2s{}
 	h.inited = false
 	h.err = ErrClosed

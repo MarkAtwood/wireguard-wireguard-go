@@ -897,3 +897,71 @@ func TestTheTranscriptNonceVectorsMatchTheOracle(t *testing.T) {
 		})
 	}
 }
+
+// TestCloseZeroesTheOwnedKey covers the last unzeroed key copy in this
+// package.
+//
+// NewBLAKE2s128MAC is the stock suite's NewMAC, so device/cookie.go reaches it
+// through suiteMAC with three keys -- and one of them is the responder's
+// rotating cookie secret, which CheckMAC2 and CreateReply each hash once per
+// datagram while the device is under load. Every unauthenticated packet that
+// reached CheckMAC2 therefore left a copy of the live secret on the heap for
+// the collector (WOLFGUARD-AGILITY-ru33.8).
+//
+// mxp3.33 zeroed blake2sHMAC.key and jd8h.1 zeroed suitewolf's hmacHash.key;
+// both missed this one, so this test is also what makes "every owned key is
+// zeroed on Close" checkable rather than merely asserted in a comment.
+//
+// The fields are reached directly because a zeroed buffer is not observable
+// through hash.Hash. That is the point: there is no behaviour to assert, only
+// the absence of the secret.
+func TestCloseZeroesTheOwnedKey(t *testing.T) {
+	t.Run("blake2s-128-keyed", func(t *testing.T) {
+		key := unhex(t, katMACKey)
+		h, err := NewBLAKE2s128MAC(key)
+		if err != nil {
+			t.Fatalf("NewBLAKE2s128MAC: %v", err)
+		}
+		mac, ok := h.(*blake2sHash)
+		if !ok {
+			t.Fatalf("NewBLAKE2s128MAC returned %T, not *blake2sHash", h)
+		}
+		if len(mac.keyed) == 0 {
+			t.Fatal("the keyed MAC holds no key copy, so this test would pass vacuously")
+		}
+		// It is a COPY, so zeroing it must not reach the caller's slice.
+		if &mac.keyed[0] == &key[0] {
+			t.Fatal("the MAC aliases the caller's key rather than owning a copy")
+		}
+		if err := mac.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for i, b := range mac.keyed {
+			if b != 0 {
+				t.Fatalf("Close left byte %d of the owned key as %#x", i, b)
+			}
+		}
+		if bytes.Equal(key, make([]byte, len(key))) {
+			t.Error("Close zeroed the caller's key as well as its own copy")
+		}
+	})
+
+	t.Run("hmac-blake2s", func(t *testing.T) {
+		h, err := NewBLAKE2sHMAC(unhex(t, katHMACKey))
+		if err != nil {
+			t.Fatalf("NewBLAKE2sHMAC: %v", err)
+		}
+		mac, ok := h.(*blake2sHMAC)
+		if !ok {
+			t.Fatalf("NewBLAKE2sHMAC returned %T, not *blake2sHMAC", h)
+		}
+		if err := mac.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for i, b := range mac.key {
+			if b != 0 {
+				t.Fatalf("Close left byte %d of the owned key as %#x", i, b)
+			}
+		}
+	})
+}
