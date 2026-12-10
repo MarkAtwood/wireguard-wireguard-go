@@ -839,8 +839,30 @@ func (peer *Peer) SetIdentifier(identifier []byte) error {
 // shares the device's.
 func (peer *Peer) identifierFor() []byte {
 	peer.suiteMu.RLock()
-	defer peer.suiteMu.RUnlock()
-	return peer.identifier
+	stored := peer.identifier
+	pinned := peer.suite
+	peer.suiteMu.RUnlock()
+
+	if len(stored) == 0 {
+		return nil
+	}
+	/* A value this device has decided not to use must not be reported as
+	 * configuration. initialState ignores a stored identifier when the suite
+	 * in force has a frozen one, so reporting it would emit a dump whose own
+	 * set path refuses it: SetIdentifier answers errFrozenIdentifier for that
+	 * suite, and the configuration would not round trip.
+	 *
+	 * Resolved rather than read off the pin, because an UNPINNED peer takes
+	 * the device's local suite, which can itself be the frozen one -- and
+	 * that path SetSuite cannot see. */
+	s := pinned
+	if s == nil {
+		s, _ = peer.device.localSuite()
+	}
+	if s != nil && s.IdentifierIsFrozen() {
+		return nil
+	}
+	return stored
 }
 
 // SetSuite pins the suite a peer initiates with, which is how an orchestrator
@@ -891,7 +913,21 @@ func (peer *Peer) SetSuite(s *suite.Suite) error {
 	changed := peer.suite != s
 	peer.suite = s
 	peer.layout = layout
+	/* A stored identifier cannot apply to a suite whose identifier is fixed by
+	 * the protocol, so it is dropped here rather than left as hidden state
+	 * that would silently come back into force if the peer were later moved to
+	 * a suite that does honour one. Logged, because this discards something an
+	 * operator configured. */
+	droppedIdentifier := ""
+	if s.IdentifierIsFrozen() && len(peer.identifier) != 0 {
+		droppedIdentifier = string(peer.identifier)
+		peer.identifier = nil
+	}
 	peer.suiteMu.Unlock()
+	if droppedIdentifier != "" {
+		device.log.Verbosef("%v - dropping identifier %q: %q fixes its identifier by the protocol",
+			peer, droppedIdentifier, s.Name())
+	}
 
 	peer.handshake.precomputedStaticStatic = ss
 

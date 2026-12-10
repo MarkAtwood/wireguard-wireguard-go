@@ -3,6 +3,7 @@ package device
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -363,4 +364,89 @@ func TestFrozenIdentifierSurvivesAPerPeerIdentifier(t *testing.T) {
 			t.Error("the per-peer identifier did not move the opening transcript")
 		}
 	})
+}
+
+// TestAFrozenPinDoesNotDumpAnIdentifierItRefuses reproduces the exact UAPI
+// sequence from mxp3.14: a peer acquires an identifier while on a non-frozen
+// suite, is then pinned to the frozen one, and the dump must still re-apply.
+//
+// jd8h.31 closed the forward direction, refusing an identifier at the setter
+// and ignoring a stored one at derivation, and opened a reverse one: the value
+// was still EMITTED, so the device produced a configuration its own set path
+// answered IpcErrorInvalid for. Two layers that both decline to use a value,
+// and a third that reports it anyway.
+func TestAFrozenPinDoesNotDumpAnIdentifierItRefuses(t *testing.T) {
+	device, stock, _ := stockDevice(t)
+	defer device.Close()
+	if !stock.IdentifierIsFrozen() {
+		t.Fatal("the stock suite's identifier is not frozen, so this proves nothing")
+	}
+
+	// A dynamic suite on the same curve, whose identifier is NOT frozen, so a
+	// per-peer identifier is legal while the peer sits on it.
+	dynamic, err := device.AcceptSuite([]byte(":X25519:HKDF-SHA-256:AEAD_AES_256_GCM"))
+	if err != nil {
+		t.Skipf("this build cannot serve a dynamic X25519 suite: %v", err)
+	}
+	if err := device.SetLocalSuite(string(dynamic.Name())); err != nil {
+		t.Fatalf("making the dynamic suite local: %v", err)
+	}
+
+	_, peerPub, err := suitestd.X25519KEX().GenerateKey()
+	if err != nil {
+		t.Fatalf("generating an X25519 peer key: %v", err)
+	}
+	var pub NoisePublicKey
+	if err := pub.SetBytes(peerPub); err != nil {
+		t.Fatalf("building the peer key: %v", err)
+	}
+
+	// Unpinned, so the peer resolves to the non-frozen local suite and the
+	// identifier is accepted and stored.
+	if err := device.IpcSet(peerLine(t, pub, "peer_identifier=foo")); err != nil {
+		t.Fatalf("setting a peer identifier on a non-frozen suite: %v", err)
+	}
+	// Now pin the frozen suite.
+	if err := device.IpcSet(peerLine(t, pub, "suite="+StockHandshakeName)); err != nil {
+		t.Fatalf("pinning the frozen suite: %v", err)
+	}
+
+	conf, err := device.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet: %v", err)
+	}
+	if strings.Contains(conf, "peer_identifier=") {
+		t.Errorf("the dump reports an identifier the device has decided not to use:\n%s", conf)
+	}
+
+	// The whole point: the dump has to re-apply.
+	restored, _, _ := stockDevice(t)
+	defer restored.Close()
+	if _, err := restored.AcceptSuite([]byte(":X25519:HKDF-SHA-256:AEAD_AES_256_GCM")); err != nil {
+		t.Fatalf("accepting the dynamic suite on the replay device: %v", err)
+	}
+	if err := restored.IpcSet(uapiSuiteLines(conf)); err != nil {
+		t.Fatalf("the device's own dump does not re-apply: %v", err)
+	}
+
+	// And a peer still on a non-frozen suite keeps reporting its identifier,
+	// so the omission is specific rather than blanket.
+	_, otherPub, err := suitestd.X25519KEX().GenerateKey()
+	if err != nil {
+		t.Fatalf("generating a second peer key: %v", err)
+	}
+	var pub2 NoisePublicKey
+	if err := pub2.SetBytes(otherPub); err != nil {
+		t.Fatalf("building the second peer key: %v", err)
+	}
+	if err := device.IpcSet(peerLine(t, pub2, "peer_identifier=bar")); err != nil {
+		t.Fatalf("setting an identifier on a second peer: %v", err)
+	}
+	conf2, err := device.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet: %v", err)
+	}
+	if !strings.Contains(conf2, "peer_identifier=bar") {
+		t.Errorf("a peer on a non-frozen suite stopped reporting its identifier:\n%s", conf2)
+	}
 }
