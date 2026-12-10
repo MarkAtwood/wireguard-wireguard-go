@@ -357,8 +357,18 @@ func TestAnAEADThatCannotEncryptIsRefusedNotFatal(t *testing.T) {
 		if err == nil {
 			t.Fatal("an AEAD that panics on Seal was accepted for a session")
 		}
-		if !errors.Is(err, errKeySize) {
-			t.Errorf("error %v does not wrap errKeySize", err)
+		/* errAEADConstruction, which is the sentinel the Errorf-versus-
+		 * Verbosef classifier matches identity on. This used to assert
+		 * errKeySize -- documented as key material not matching the length
+		 * its suite prescribes, which a library built without the algorithm
+		 * has nothing to do with -- so the one failure all three recover
+		 * sites exist for was not recognised as the build defect it is
+		 * (WOLFGUARD-AGILITY-ru33.12). */
+		if !errors.Is(err, errAEADConstruction) {
+			t.Errorf("error %v does not wrap errAEADConstruction", err)
+		}
+		if errors.Is(err, errRejected) {
+			t.Error("a build defect is classed as a packet rejection, so it logs below the default level")
 		}
 		if !strings.Contains(err.Error(), "cannot encrypt") {
 			t.Errorf("error %q does not say what went wrong", err)

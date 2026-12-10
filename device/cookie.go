@@ -349,10 +349,16 @@ func (st *CookieChecker) CreateReply(
 	 * cookie. accept() also trial-seals the cookie AEAD so such a suite is
 	 * never served, but this is the guard that makes the path non-fatal if
 	 * anything reaches it anyway. */
+	/* errAEADConstruction, not errNoSuite. The suite is present and correct
+	 * here; what failed is the cipher inside it, and errNoSuite is documented
+	 * as a peer being given no suite to use -- which points an operator at
+	 * the configuration rather than at the build. This is the same condition
+	 * aeadSeal and trialSeal recover, and the log-level classifier matches
+	 * identity on errAEADConstruction (WOLFGUARD-AGILITY-ru33.12). */
 	defer func() {
 		if r := recover(); r != nil {
 			reply, err = nil, fmt.Errorf("suite %q could not seal a cookie reply: %v: %w",
-				s.Name(), r, errNoSuite)
+				s.Name(), r, errAEADConstruction)
 		}
 	}()
 

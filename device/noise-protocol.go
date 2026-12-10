@@ -132,9 +132,20 @@ const (
 //
 // One trial per session, at the rate handshakes complete rather than packets.
 func trialSeal(name []byte, a cipher.AEAD) (err error) {
+	/* errAEADConstruction, not errKeySize. All three Seal-panic recover sites
+	 * exist for ONE condition -- cipher.AEAD has no error return, so a backend
+	 * that cannot encrypt can only panic -- and they used to wrap it in three
+	 * unrelated sentinels. errKeySize is documented as key material not
+	 * matching the length its suite prescribes, which a library built without
+	 * the algorithm has nothing to do with, and the Errorf-versus-Verbosef
+	 * classifier matches identity on errAEADConstruction, so this failure was
+	 * not recognised as the build defect it is (WOLFGUARD-AGILITY-ru33.12).
+	 *
+	 * The geometry checks in checkTransportAEAD below are a different thing
+	 * and keep errKeySize: those really are a length disagreement. */
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("suite %q cannot encrypt: %v: %w", name, r, errKeySize)
+			err = fmt.Errorf("suite %q cannot encrypt: %v: %w", name, r, errAEADConstruction)
 		}
 	}()
 	/* A NON-EMPTY plaintext, which matters twice.

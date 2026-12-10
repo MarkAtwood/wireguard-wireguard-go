@@ -8,6 +8,7 @@ package device
 import (
 	"bytes"
 	"crypto/cipher"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -642,6 +643,19 @@ func TestACookieAEADThatCannotSealIsRefusedNotFatal(t *testing.T) {
 		}
 		if reply != nil {
 			t.Error("CreateReply returned a reply alongside an error")
+		}
+		/* Matched by identity, which no test did before. All three
+		 * Seal-panic recover sites exist for one condition and this one used
+		 * to wrap it in errNoSuite -- documented as a peer being given no
+		 * suite to use, which points an operator at the configuration when
+		 * the suite is present and correct and the cipher inside it is what
+		 * failed. errAEADConstruction is the sentinel the log-level
+		 * classifier matches on (WOLFGUARD-AGILITY-ru33.12). */
+		if !errors.Is(err, errAEADConstruction) {
+			t.Errorf("error %v does not wrap errAEADConstruction", err)
+		}
+		if errors.Is(err, errNoSuite) {
+			t.Errorf("error %v is reported as a missing suite, but the suite is present and its cipher failed", err)
 		}
 	})
 
