@@ -198,6 +198,8 @@ func release(counts map[int]int, n int) {
 	counts[n]--
 }
 
+/* ---------- configuration ---------- */
+
 // accept records a suite as acceptable, refusing one whose message lengths
 // collide with a suite already accepted.
 //
@@ -310,8 +312,6 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 	device.claimSizes(layout, name)
 	return layout, nil
 }
-
-/* ---------- configuration ---------- */
 
 // AcceptSuite registers a dynamic handshake name as acceptable, so a device
 // mid-migration can serve both the old suite and the new one.
@@ -738,6 +738,15 @@ func (device *Device) localSuite() (*suite.Suite, wire.Layout) {
 	return device.suites.local, device.suites.localLayout
 }
 
+// kex is the key exchange of the suite this device initiates with.
+func (device *Device) kex() suite.KEX {
+	s, _ := device.localSuite()
+	if s == nil {
+		return nil
+	}
+	return s.KEX
+}
+
 /* ---------- pre-authentication length gates ---------- */
 
 // acceptsInitiationSize reports whether any accepted suite produces an
@@ -1125,13 +1134,4 @@ func (device *Device) suiteForResponsePacket(packet []byte) (*suite.Suite, wire.
 		return nil, wire.Layout{}, false
 	}
 	return s, layout, true
-}
-
-// kex is the key exchange of the suite this device initiates with.
-func (device *Device) kex() suite.KEX {
-	s, _ := device.localSuite()
-	if s == nil {
-		return nil
-	}
-	return s.KEX
 }
