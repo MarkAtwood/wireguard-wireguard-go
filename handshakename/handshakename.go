@@ -99,7 +99,7 @@ func permitted(b byte) bool {
 // Name is a parsed dynamic handshake name holding the exact bytes that must be
 // hashed, together with the bounds of each primitive within them.
 //
-// The zero Name is not valid; obtain one from Parse or Build.
+// The zero Name is not valid; obtain one from Parse.
 type Name struct {
 	raw    []byte
 	bounds [fields][2]int
@@ -166,21 +166,6 @@ func Parse(raw []byte) (Name, error) {
 	return n, nil
 }
 
-// Build assembles a dynamic name from three primitive names, for the initiating
-// side. It applies the same grammar Parse enforces, so a name this package
-// produces is one it will also accept.
-func Build(kex, kdf, aead string) (Name, error) {
-	raw := make([]byte, 0, MaxLen)
-	for _, part := range [fields]string{kex, kdf, aead} {
-		if part == "" {
-			return Name{}, fmt.Errorf("building %q/%q/%q: %w", kex, kdf, aead, ErrEmptyField)
-		}
-		raw = append(raw, Lead)
-		raw = append(raw, part...)
-	}
-	return Parse(raw)
-}
-
 // Raw returns the exact bytes to hash into the initial chaining key, or to
 // place on the wire.
 //
@@ -188,18 +173,6 @@ func Build(kex, kdf, aead string) (Name, error) {
 // returned rather than copied because every caller hashes it immediately.
 func (n Name) Raw() []byte {
 	return n.raw
-}
-
-// Len is the encoded length of the name.
-func (n Name) Len() int {
-	return len(n.raw)
-}
-
-// String renders the name for logs and diagnostics. It is byte-identical to
-// Raw for any Name obtained from Parse or Build, but Raw is what callers must
-// hash: a future change here must never become the source of a chaining key.
-func (n Name) String() string {
-	return string(n.raw)
 }
 
 // KEX, KDF and AEAD return the primitive names as received.

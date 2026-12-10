@@ -90,9 +90,6 @@ func TestParseExtractsPrimitives(t *testing.T) {
 			if !bytes.Equal(n.Raw(), []byte(tt.in)) {
 				t.Errorf("Raw() = %q, want the received bytes %q", n.Raw(), tt.in)
 			}
-			if n.Len() != len(tt.in) {
-				t.Errorf("Len() = %d, want %d", n.Len(), len(tt.in))
-			}
 		})
 	}
 }
@@ -224,79 +221,6 @@ func TestParseCopiesInput(t *testing.T) {
 	}
 }
 
-func TestBuildRoundTrips(t *testing.T) {
-	tests := []struct {
-		name           string
-		kex, kdf, aead string
-		want           string
-	}{
-		{name: "fips suite", kex: "P-256", kdf: "HKDF-SHA-256", aead: "AEAD_AES_256_GCM", want: fipsName},
-		{name: "stock suite", kex: "X25519", kdf: "HKDF-BLAKE2S-256", aead: "AEAD_CHACHA20_POLY1305", want: stockName},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			n, err := Build(tt.kex, tt.kdf, tt.aead)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if string(n.Raw()) != tt.want {
-				t.Fatalf("Build produced %q, want %q", n.Raw(), tt.want)
-			}
-
-			again, err := Parse(n.Raw())
-			if err != nil {
-				t.Fatalf("Parse of a Built name: %v", err)
-			}
-			if !bytes.Equal(again.Raw(), n.Raw()) {
-				t.Errorf("round trip changed the bytes: %q then %q", n.Raw(), again.Raw())
-			}
-			if again.KEX() != tt.kex || again.KDF() != tt.kdf || again.AEAD() != tt.aead {
-				t.Errorf("round trip changed the fields: %q/%q/%q", again.KEX(), again.KDF(), again.AEAD())
-			}
-		})
-	}
-}
-
-func TestBuildRejects(t *testing.T) {
-	tests := []struct {
-		name           string
-		kex, kdf, aead string
-		want           error
-	}{
-		{name: "empty kex", kdf: "HKDF-SHA-256", aead: "AEAD_AES_256_GCM", want: ErrEmptyField},
-		{name: "empty kdf", kex: "P-256", aead: "AEAD_AES_256_GCM", want: ErrEmptyField},
-		{name: "empty aead", kex: "P-256", kdf: "HKDF-SHA-256", want: ErrEmptyField},
-		{
-			name: "colon smuggled into a field",
-			kex:  "P-256:extra", kdf: "HKDF-SHA-256", aead: "AEAD_AES_256_GCM",
-			want: ErrFieldCount,
-		},
-		{
-			name: "disallowed byte in a field",
-			kex:  "P 256", kdf: "HKDF-SHA-256", aead: "AEAD_AES_256_GCM",
-			want: ErrBadCharacter,
-		},
-		{
-			name: "field long enough to breach the cap",
-			kex:  strings.Repeat("A", MaxLen), kdf: "b", aead: "c",
-			want: ErrTooLong,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			n, err := Build(tt.kex, tt.kdf, tt.aead)
-			if !errors.Is(err, tt.want) {
-				t.Fatalf("Build error = %v, want %v", err, tt.want)
-			}
-			if n.Raw() != nil {
-				t.Errorf("Build returned a usable Name alongside an error: %q", n.Raw())
-			}
-		})
-	}
-}
-
 // TestDistinctNamesDeriveDistinctChainKeys is the domain-separation property:
 // two suites must never share an initial chaining key, and a dynamic name must
 // never collide with a legacy fixed string.
@@ -325,26 +249,6 @@ func TestDistinctNamesDeriveDistinctChainKeys(t *testing.T) {
 			t.Errorf("%q and %q derive the same chaining key", prev, name)
 		}
 		seen[key] = name
-	}
-}
-
-// TestStringMatchesRaw locks the invariant documented on String: it exists for
-// logs, and it must stay byte-identical to Raw so that nobody can quietly start
-// hashing it instead.
-func TestStringMatchesRaw(t *testing.T) {
-	for _, name := range []string{fipsName, stockName, ":a:b:c"} {
-		t.Run(name, func(t *testing.T) {
-			n, err := Parse([]byte(name))
-			if err != nil {
-				t.Fatalf("Parse(%q): %v", name, err)
-			}
-			if n.String() != string(n.Raw()) {
-				t.Errorf("String() = %q, Raw() = %q; they must not diverge", n.String(), n.Raw())
-			}
-			if n.String() != name {
-				t.Errorf("String() = %q, want the received bytes %q", n.String(), name)
-			}
-		})
 	}
 }
 
