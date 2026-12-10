@@ -53,8 +53,13 @@ func TestCookieMAC1(t *testing.T) {
 		if !checker.CheckMAC1(s, msg) {
 			t.Fatal("MAC1 generation/verification failed")
 		}
+		/* False because this checker has issued no cookie, so its mac2
+		 * secret is still the zero time and CheckMAC2 returns at its
+		 * staleness check. It is a statement about the state, not a check of
+		 * the mac2 construction; TestCookieMACsAgainstExternalVectors and the
+		 * CreateReply round trip below cover that. */
 		if checker.CheckMAC2(s, msg, src) {
-			t.Fatal("MAC2 generation/verification failed")
+			t.Fatal("mac2 verified against a checker that has issued no cookie")
 		}
 	}
 
@@ -239,6 +244,26 @@ func TestCookieRejectsMessagesTooShortForItsMACs(t *testing.T) {
 	checker.Init(pk)
 
 	src := []byte{192, 168, 13, 37}
+
+	/* Issue a cookie first, so the checker holds a current mac2 secret.
+	 *
+	 * Without this the CheckMAC2 assertion below establishes nothing. Init
+	 * leaves mac2.secretSet at the zero time, so time.Since is about two
+	 * thousand years and CheckMAC2 returns at its staleness check -- which
+	 * means the length guard could be DELETED and the subtests would stay
+	 * green. With a fresh secret the guard is load-bearing: for a 0 or 1 byte
+	 * message smac2 is negative, and msg[:smac2] panics without it
+	 * (WOLFGUARD-AGILITY-ru33.55). */
+	warm := make([]byte, 2*macSize+MinTransportOverhead)
+	if _, err := checker.CreateReply(s, warm, 1, src); err != nil {
+		t.Fatalf("issuing a cookie to make the mac2 secret current: %v", err)
+	}
+	checker.RLock()
+	fresh := time.Since(checker.mac2.secretSet) <= CookieRefreshTime
+	checker.RUnlock()
+	if !fresh {
+		t.Fatal("the mac2 secret is still stale, so CheckMAC2 would return before its length guard")
+	}
 
 	for _, n := range []int{0, 1, macSize, 2*macSize - 1} {
 		t.Run(strconv.Itoa(n)+" bytes", func(t *testing.T) {

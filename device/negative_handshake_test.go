@@ -409,6 +409,28 @@ func TestMAC1IsNoOracleForTheAcceptSet(t *testing.T) {
 	}
 	served, _ := device.localSuite()
 	servedPacket := forgedInitiation(t, devicePublicKey(device), served, mustLayout(t, served))
+
+	/* Issuing the reply, which is the work the paragraph above is about and
+	 * the thing CheckMAC2 alone never exercises. CreateReply derives the
+	 * cookie, seals it under the suite's AEAD and generates the mac2 secret
+	 * on first use; none of that may be asymmetric. */
+	calls.Store(0)
+	if _, err := device.cookieChecker.CreateReply(served, servedPacket, 1, []byte{1}); err != nil {
+		t.Fatalf("CreateReply: %v", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("issuing a cookie reply cost %d scalar multiplications, want 0", n)
+	}
+
+	/* And then verifying the absent cookie, with the secret now current.
+	 *
+	 * The order matters. Before CreateReply ran, the checker's mac2 secret was
+	 * the zero time, so CheckMAC2 returned at its staleness check three
+	 * statements in -- the count was 0 because nothing executed, and the block
+	 * would have passed verbatim with CheckMAC2 replaced by `return false`.
+	 * Note also that CheckMAC2 does not consult the load state at all; only
+	 * receive.go does, so the underLoadUntil store above describes the
+	 * scenario rather than gating this call (WOLFGUARD-AGILITY-ru33.55). */
 	calls.Store(0)
 	if device.cookieChecker.CheckMAC2(served, servedPacket, []byte{1}) {
 		t.Error("mac2 verified on a packet carrying no cookie")
