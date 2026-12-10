@@ -500,3 +500,90 @@ func TestAllZeroPrivateKeyRemovesTheIdentity(t *testing.T) {
 		t.Error("the replacement key was not installed")
 	}
 }
+
+// TestSetPrivateKeyReleasesEveryHandshakeOnAnEarlyReturn covers the per-peer
+// read-lock window.
+//
+// SetPrivateKey read-locks every peer's handshake up front and used to release
+// them with hand-placed loops at each exit. Upstream's window spans 31 lines
+// with no early return inside it; this fork's grew to 196, taking in the
+// identity gate, the three-phase drop and unpin, the suites lock and the
+// precomputation loop, and the one early return had to be paired by hand. A
+// return added anywhere in that region leaked every lock, and the next writer
+// of any of those handshakes would block forever on something no watchdog
+// sees (WOLFGUARD-AGILITY-ru33.31).
+//
+// The release is now deferred inside a closure, which is the idiom this fork
+// built for exactly this hazard in consumeMessageInitiation and recorded as
+// GOOD in mxp3.8. This test is what notices if that is undone, or if a return
+// is added outside the closure.
+func TestSetPrivateKeyReleasesEveryHandshakeOnAnEarlyReturn(t *testing.T) {
+	registerOtherCurvesForTest(t)
+
+	tun := tuntest.NewChannelTUN()
+	device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelSilent, ""))
+	/* Not closed if the test has already failed. A leaked read lock is
+	 * exactly what makes Close block -- RemoveAllPeers takes each handshake
+	 * for writing -- and go test's own -timeout panic discards buffered test
+	 * output, so closing on the failure path would replace the diagnosis
+	 * with a goroutine dump. That is the same trap rekey_concurrency_test
+	 * records. */
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log("not closing the device: a leaked handshake lock would block Close and lose this output")
+			return
+		}
+		device.Close()
+	})
+
+	var peers []*Peer
+	for i := 0; i < 3; i++ {
+		sk, err := newPrivateKey(testKEX())
+		if err != nil {
+			t.Fatalf("generating a peer identity: %v", err)
+		}
+		peer, err := device.NewPeer(sk.publicKeyOrFatal(t))
+		if err != nil {
+			t.Fatalf("NewPeer: %v", err)
+		}
+		peers = append(peers, peer)
+	}
+
+	/* A 48 byte scalar against the P-256 local suite, which is the one error
+	 * raised inside the window today: the public-key derivation fails before
+	 * anything is installed. */
+	p384Priv, _, err := suitestd.P384KEX().GenerateKey()
+	if err != nil {
+		t.Fatalf("generating a P-384 scalar: %v", err)
+	}
+	if len(p384Priv) != 48 {
+		t.Fatalf("P-384 scalar is %d bytes, expected 48", len(p384Priv))
+	}
+	var sk NoisePrivateKey
+	if err := sk.SetBytes(p384Priv); err != nil {
+		t.Fatalf("installing a 48 byte scalar: %v", err)
+	}
+	if err := device.SetPrivateKey(sk); err == nil {
+		t.Fatal("a key the local suite cannot serve was accepted, so no early return was taken")
+	} else if !errors.Is(err, suitewolf.ErrKeySize) {
+		t.Fatalf("SetPrivateKey failed with %v, not the in-window derivation error; this test no longer drives the window", err)
+	}
+
+	// Every handshake must be free. TryLock rather than Lock, so a leak is a
+	// failure rather than a hung test with no output.
+	for i, peer := range peers {
+		if !peer.handshake.mutex.TryLock() {
+			t.Fatalf("peer %d's handshake is still read-locked after an early return inside the window", i)
+		}
+		peer.handshake.mutex.Unlock()
+	}
+
+	// And the device still works afterwards: a usable key installs.
+	good, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a usable identity: %v", err)
+	}
+	if err := device.SetPrivateKey(good); err != nil {
+		t.Fatalf("a usable key was refused after the early return: %v", err)
+	}
+}
