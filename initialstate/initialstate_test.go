@@ -1,6 +1,7 @@
 package initialstate
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -369,4 +370,59 @@ func TestDeriveRefusesAFailedHash(t *testing.T) {
 	if st.ChainKey != nil || st.Hash != nil {
 		t.Fatalf("Derive returned state alongside an error: %+v", st)
 	}
+}
+
+// TestValidIdentifier pins the grammar. The deployed values must pass and
+// anything that breaks the UAPI round trip must not.
+func TestValidIdentifier(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		id   string
+		ok   bool
+	}{
+		{name: "the deployed wolfGuard identifier", id: "WolfGuard v1 info@wolfssl.com", ok: true},
+		{name: "stock WireGuard's identifier", id: "WireGuard v1 zx2c4 Jason@zx2c4.com", ok: true},
+		{name: "a single printable byte", id: "x", ok: true},
+		{name: "an equals sign, which UAPI round trips", id: "a=b", ok: true},
+		{name: "the full printable range", id: " !~", ok: true},
+		{name: "empty", id: "", ok: false},
+		{name: "a newline, which injects a config line", id: "x\nlisten_port=9", ok: false},
+		{name: "a bare newline", id: "x\n", ok: false},
+		{name: "a carriage return", id: "x\r", ok: false},
+		{name: "a tab", id: "x\ty", ok: false},
+		{name: "a NUL", id: "x\x00", ok: false},
+		{name: "a DEL", id: "x\x7f", ok: false},
+		{name: "non-ASCII", id: "wolfGuard é", ok: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidIdentifier([]byte(tt.id))
+			if tt.ok && err != nil {
+				t.Fatalf("ValidIdentifier(%q) = %v, want nil", tt.id, err)
+			}
+			if !tt.ok && err == nil {
+				t.Fatalf("ValidIdentifier(%q) = nil, want an error", tt.id)
+			}
+		})
+	}
+
+	t.Run("at the cap", func(t *testing.T) {
+		if err := ValidIdentifier(bytes.Repeat([]byte("x"), MaxIdentifierLen)); err != nil {
+			t.Fatalf("an identifier of exactly the cap was refused: %v", err)
+		}
+	})
+	t.Run("one over the cap", func(t *testing.T) {
+		err := ValidIdentifier(bytes.Repeat([]byte("x"), MaxIdentifierLen+1))
+		if !errors.Is(err, ErrIdentifierGrammar) {
+			t.Fatalf("error = %v, want ErrIdentifierGrammar", err)
+		}
+	})
+
+	t.Run("Derive refuses one too", func(t *testing.T) {
+		// Defence in depth: a state must never be derived from an identifier
+		// that cannot be configured or round tripped.
+		_, err := Derive(sha256.New, []byte("Noise_IKpsk2_TEST"), []byte("x\nlisten_port=9"))
+		if !errors.Is(err, ErrIdentifierGrammar) {
+			t.Fatalf("Derive error = %v, want ErrIdentifierGrammar", err)
+		}
+	})
 }

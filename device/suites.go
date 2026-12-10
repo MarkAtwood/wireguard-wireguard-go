@@ -585,8 +585,14 @@ func (device *Device) identifierLocked() []byte {
 // Every state is derived before any is installed, so a failure part way through
 // cannot leave the accept set half converted.
 func (device *Device) SetIdentifier(identifier []byte) error {
-	if len(identifier) == 0 {
-		return errEmptyIdentifier
+	/* Grammar before anything else. The identifier is emitted back verbatim
+	 * by IpcGetOperation into a newline-delimited key=value stream, so a
+	 * value carrying a newline yields a dump that no longer parses as the
+	 * configuration it came from, and it is hashed into the transcript state,
+	 * so it has to match the far end byte for byte. Checked here rather than
+	 * at the UAPI layer so a programmatic caller cannot bypass it. */
+	if err := initialstate.ValidIdentifier(identifier); err != nil {
+		return err
 	}
 
 	device.staticIdentity.Lock()
@@ -795,8 +801,10 @@ func (peer *Peer) initialState(s *suite.Suite) (initialstate.State, error) {
 // a peer either has an identifier of its own or shares this device's, and
 // "shares this device's" is the absence of one.
 func (peer *Peer) SetIdentifier(identifier []byte) error {
-	if len(identifier) == 0 {
-		return fmt.Errorf("peer %v: %w", peer, errEmptyIdentifier)
+	/* Same grammar as the device's, and for the same reasons: this one is
+	 * emitted verbatim inside the peer block of a dump. */
+	if err := initialstate.ValidIdentifier(identifier); err != nil {
+		return fmt.Errorf("peer %v: %w", peer, err)
 	}
 
 	owned := bytes.Clone(identifier)

@@ -7,6 +7,7 @@ package device
 
 import (
 	"bytes"
+	"errors"
 	"golang.zx2c4.com/wireguard/initialstate"
 	"strings"
 	"sync"
@@ -350,4 +351,108 @@ func TestAcceptSuiteUnderConcurrentSetIdentifier(t *testing.T) {
 			t.Errorf("%q has a chain key that disagrees with a fresh derivation", name)
 		}
 	}
+}
+
+// TestIdentifierGrammarIsEnforcedAtBothSetters covers the UAPI round trip the
+// grammar protects, at the device and at a peer.
+//
+// Enforcement is in the setters rather than in the UAPI parser, so a
+// programmatic caller cannot bypass it; the UAPI cases below go through the
+// same setters and so are covered by the same check.
+func TestIdentifierGrammarIsEnforcedAtBothSetters(t *testing.T) {
+	const injecting = "x\nlisten_port=9999"
+
+	t.Run("the device setter refuses a newline", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+		before := device.deviceIdentifier()
+
+		if err := device.SetIdentifier([]byte(injecting)); !errors.Is(err, initialstate.ErrIdentifierGrammar) {
+			t.Fatalf("SetIdentifier error = %v, want ErrIdentifierGrammar", err)
+		}
+		if got := device.deviceIdentifier(); !bytes.Equal(got, before) {
+			t.Errorf("the identifier changed to %q despite the refusal", got)
+		}
+	})
+
+	// What the grammar can and cannot do, stated as a test so the boundary is
+	// not mistaken later.
+	//
+	// It CANNOT stop injection by whatever composes UAPI text. IpcSet splits
+	// on newlines before any value reaches a setter, so "identifier=x\n
+	// listen_port=9999" is simply two legal lines and the port is applied.
+	// That is inherent to composing a line-oriented protocol from untrusted
+	// pieces and belongs to the composer, which already holds UAPI access.
+	//
+	// What it DOES guarantee is that no path can store a value that breaks
+	// the dump, so IpcGet output always re-parses as the configuration it
+	// came from. That is the failure the bead is about: the identifier is
+	// hashed into the transcript state, so a lossy round trip leaves the
+	// restored device deriving a different opening state and no peer
+	// completing a handshake.
+	t.Run("a newline can never be stored, so the dump always re-parses", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+
+		// Accepted, because the parser saw two lines rather than one value.
+		if err := device.IpcSet("identifier=" + injecting + "\n"); err != nil {
+			t.Fatalf("IpcSet: %v", err)
+		}
+		id := device.deviceIdentifier()
+		if bytes.ContainsAny(id, "\n\r") {
+			t.Fatalf("the stored identifier %q carries a line break", id)
+		}
+
+		conf, err := device.IpcGet()
+		if err != nil {
+			t.Fatalf("IpcGet: %v", err)
+		}
+		// Every emitted identifier line is one line, so replaying the dump
+		// yields the same identifier rather than a stray directive.
+		restored := randDevice(t)
+		defer restored.Close()
+		if err := restored.IpcSet(uapiSuiteLines(conf) + "identifier=" + string(id) + "\n"); err != nil {
+			t.Fatalf("replaying the dump: %v", err)
+		}
+		if got := restored.deviceIdentifier(); !bytes.Equal(got, id) {
+			t.Errorf("round trip gave %q, want %q", got, id)
+		}
+	})
+
+	t.Run("the peer setter refuses a newline", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+
+		peerSK, err := newPrivateKey(testKEX())
+		if err != nil {
+			t.Fatalf("generating a peer identity: %v", err)
+		}
+		peer, err := device.NewPeer(peerSK.publicKeyOrFatal(t))
+		if err != nil {
+			t.Fatalf("NewPeer: %v", err)
+		}
+		if err := peer.SetIdentifier([]byte(injecting)); !errors.Is(err, initialstate.ErrIdentifierGrammar) {
+			t.Fatalf("Peer.SetIdentifier error = %v, want ErrIdentifierGrammar", err)
+		}
+	})
+
+	t.Run("a dump still round trips after a legal identifier", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+		if err := device.SetIdentifier([]byte("an.orchestrator chose this v2")); err != nil {
+			t.Fatalf("SetIdentifier: %v", err)
+		}
+		conf, err := device.IpcGet()
+		if err != nil {
+			t.Fatalf("IpcGet: %v", err)
+		}
+		restored := randDevice(t)
+		defer restored.Close()
+		if err := restored.IpcSet(uapiSuiteLines(conf) + "identifier=an.orchestrator chose this v2\n"); err != nil {
+			t.Fatalf("replaying: %v", err)
+		}
+		if got := restored.deviceIdentifier(); string(got) != "an.orchestrator chose this v2" {
+			t.Errorf("restored identifier = %q", got)
+		}
+	})
 }

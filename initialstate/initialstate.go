@@ -39,6 +39,8 @@ var (
 	ErrEmptyName       = errors.New("initialstate: handshake name is empty")
 	ErrEmptyIdentifier = errors.New("initialstate: identifier is empty")
 	ErrNilHash         = errors.New("initialstate: hash constructor returned nil")
+	// ErrIdentifierGrammar reports an identifier outside the grammar below.
+	ErrIdentifierGrammar = errors.New("initialstate: identifier is outside the permitted grammar")
 )
 
 // State is the precomputed Noise initial state for one suite.
@@ -65,8 +67,11 @@ func Derive(newHash func() hash.Hash, name, identifier []byte) (State, error) {
 		return State{}, ErrNoHash
 	case len(name) == 0:
 		return State{}, ErrEmptyName
-	case len(identifier) == 0:
-		return State{}, fmt.Errorf("deriving for name %q: %w", name, ErrEmptyIdentifier)
+	}
+	// Checked here as well as at the setters, so a state is never derived
+	// from an identifier that cannot be configured or round tripped.
+	if err := ValidIdentifier(identifier); err != nil {
+		return State{}, fmt.Errorf("deriving for name %q: %w", name, err)
 	}
 
 	// Every write and every finalisation is checked. A backend over a
@@ -171,6 +176,56 @@ type errHash interface {
 func hashErr(h hash.Hash) error {
 	if e, ok := h.(errHash); ok {
 		return e.Err()
+	}
+	return nil
+}
+
+// MaxIdentifierLen caps the identifier.
+//
+// There is no protocol reason for a limit -- the identifier is hashed, so any
+// length derives a state -- so this is a configuration-sanity bound. It is
+// generous against the two deployed values, which are 29 and 34 bytes.
+const MaxIdentifierLen = 128
+
+// ValidIdentifier reports whether an identifier may be configured.
+//
+// WHY THERE IS A GRAMMAR AT ALL. UAPI is a newline-delimited key=value stream
+// and the identifier is emitted back verbatim by IpcGetOperation, so a value
+// carrying a newline produces a dump that no longer parses as the
+// configuration it came from: identifier="x\nlisten_port=9" comes back as two
+// lines and the second is applied as a device directive on the next set.
+//
+// Two things break even with no attacker. The identifier is hashed into the
+// initial chaining key and the transcript hash, so it has to match the far end
+// byte for byte, and a value that does not survive a get/set round trip leaves
+// the restored device deriving a different opening state, after which no peer
+// completes a handshake. And orchestrator-mediated configuration is the stated
+// deployment model, so a management plane permitted to set identifiers and not
+// ports or keys would be able to set all of them by composing one line.
+//
+// Printable ASCII, 0x20 to 0x7E, admits both deployed values with their
+// spaces, '@' and '.', and excludes every control character including CR and
+// LF. '=' is permitted deliberately: UAPI splits on the FIRST '=', so a value
+// containing one round trips unchanged.
+//
+// Enforced here, at the point the identifier is consumed, rather than at the
+// UAPI layer, so a programmatic caller of the exported setters cannot bypass
+// it. Note the contrast this closes: handshake names get a deliberately
+// hostile grammar with a length cap and a restricted character set, and the
+// identifier travels the same path into the same transcript state.
+func ValidIdentifier(identifier []byte) error {
+	if len(identifier) == 0 {
+		return ErrEmptyIdentifier
+	}
+	if len(identifier) > MaxIdentifierLen {
+		return fmt.Errorf("identifier is %d bytes, the limit is %d: %w",
+			len(identifier), MaxIdentifierLen, ErrIdentifierGrammar)
+	}
+	for i, b := range identifier {
+		if b < 0x20 || b > 0x7E {
+			return fmt.Errorf("identifier byte %d is %#02x, outside printable ASCII: %w",
+				i, b, ErrIdentifierGrammar)
+		}
 	}
 	return nil
 }
