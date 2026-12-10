@@ -15,6 +15,7 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/suitestd"
+	"golang.zx2c4.com/wireguard/suitewolf"
 	"golang.zx2c4.com/wireguard/tun/tuntest"
 	"golang.zx2c4.com/wireguard/wire"
 )
@@ -365,10 +366,23 @@ func TestPrivateKeyOfAnyRegisteredLengthIsConfigurable(t *testing.T) {
 		device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelSilent, ""))
 		defer device.Close()
 
-		// A 48 byte scalar against the seeded P-256 local suite.
+		/* A 48 byte scalar against the seeded P-256 local suite, matched
+		 * against the sentinel the way the subtests above match theirs.
+		 *
+		 * err == nil was satisfied by ANY error -- a hex length check, a
+		 * maximum-size guard, a UAPI parse failure -- so it kept passing if
+		 * the guard it names stopped firing, as long as something else failed
+		 * first (WOLFGUARD-AGILITY-ru33.69).
+		 *
+		 * The guard is suitewolf's key-length check inside the public-key
+		 * derivation, NOT errStaticIdentityKEX: SetPrivateKey derives the
+		 * public key before any suite is consulted, so a scalar of the wrong
+		 * length for the curve never reaches the identity gate. A scalar of
+		 * the RIGHT length for the wrong curve does, and that is what the
+		 * errStaticIdentityKEX subtests above cover. */
 		err := device.IpcSet("private_key=" + hex.EncodeToString(p384Priv) + "\n")
-		if err == nil {
-			t.Fatal("a key the local suite cannot serve was accepted")
+		if !errors.Is(err, suitewolf.ErrKeySize) {
+			t.Fatalf("IpcSet error = %v, want %v", err, suitewolf.ErrKeySize)
 		}
 		if n := len(device.staticIdentity.privateKey.Bytes()); n != 0 {
 			t.Errorf("the device kept %d bytes of a refused key", n)
