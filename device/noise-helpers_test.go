@@ -9,11 +9,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"golang.zx2c4.com/wireguard/suite"
-	"golang.zx2c4.com/wireguard/suitewolf"
 	"hash"
 	"io"
 	"testing"
+
+	"golang.zx2c4.com/wireguard/suite"
+	"golang.zx2c4.com/wireguard/suitewolf"
 )
 
 // closeCounter is a hash.Hash that records how often it was closed.

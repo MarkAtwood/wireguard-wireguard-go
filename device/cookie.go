@@ -11,9 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.zx2c4.com/wireguard/suite"
-
 	wolfSSL "github.com/wolfssl/go-wolfssl"
+	"golang.zx2c4.com/wireguard/suite"
 )
 
 /* The mac1 and mac2 keys, the MAC algorithm and the length of the mac1 and mac2

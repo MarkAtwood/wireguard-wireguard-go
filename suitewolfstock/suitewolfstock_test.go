@@ -2,18 +2,17 @@ package suitewolfstock
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"testing"
 
-	"golang.org/x/crypto/chacha20poly1305"
-
-	"crypto/hmac"
 	"golang.org/x/crypto/blake2s"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.zx2c4.com/wireguard/suite"
-	"hash"
 )
 
 // Known answers from oracles/stock-primitives-oracle.py in the

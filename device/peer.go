@@ -6,9 +6,6 @@
 package device
 
 import (
-	"golang.zx2c4.com/wireguard/suite"
-	"golang.zx2c4.com/wireguard/wire"
-
 	"container/list"
 	"errors"
 	"fmt"
@@ -17,6 +14,8 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/suite"
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 type Peer struct {
