@@ -146,7 +146,7 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 			 * turn that default into a pin as soon as the configuration was
 			 * read back and re-applied. */
 			if id := peer.identifierFor(); len(id) != 0 {
-				sendf("identifier=%s", id)
+				sendf("peer_identifier=%s", id)
 			}
 			sendf("protocol_version=1")
 			peer.endpoint.Lock()
@@ -430,8 +430,24 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set peer suite: %w", err)
 		}
 
-	case "identifier":
-		device.log.Verbosef("%v - UAPI: Updating identifier", peer.Peer)
+	/* peer_identifier, not identifier.
+	 *
+	 * Dispatch between the device and peer sections is positional -- the
+	 * first public_key= line flips it -- and every other key is valid in
+	 * exactly one section, so a misplaced line is an error rather than a
+	 * silent retarget. Spelling this one the same as the device's would have
+	 * made it the first key valid in both with a different meaning, so an
+	 * operator appending identifier=... to the end of a config file would
+	 * have pinned the last peer instead of setting the device, with no error
+	 * and nothing in the log to tell the two apart.
+	 *
+	 * Renamed while nothing consumed it: the key is read by no other
+	 * implementation -- the kernel carries the identifier as a per-suite
+	 * compile-time constant and wg-fips and the rig never send it -- so the
+	 * cost of the distinct spelling is zero today and rises once anything
+	 * does. */
+	case "peer_identifier":
+		device.log.Verbosef("%v - UAPI: Updating the peer's identifier", peer.Peer)
 
 		/* The identifier of this peer's far end, which is what this device
 		 * begins a transcript with when it initiates to it. Validated before

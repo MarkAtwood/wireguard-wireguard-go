@@ -217,7 +217,7 @@ func TestUAPIRoundTripsIdentifiers(t *testing.T) {
 	conf := uapiCfg(
 		"identifier", otherIdentifier,
 		"accept_suite", sha384SuiteName,
-	) + peerLine(t, peerKey, "identifier="+otherIdentifier)
+	) + peerLine(t, peerKey, "peer_identifier="+otherIdentifier)
 
 	if err := device.IpcSet(conf); err != nil {
 		t.Fatalf("IpcSet: %v", err)
@@ -240,10 +240,14 @@ func TestUAPIRoundTripsIdentifiers(t *testing.T) {
 		t.Errorf("the identifier is reported at %d and the accept set at %d; the identifier has to come first or a re-applied configuration derives the wrong state", idAt, acceptAt)
 	}
 
-	// The peer's identifier is reported too, and only because it was set.
-	if strings.Count(got, "identifier="+otherIdentifier) != 2 {
-		t.Errorf("want the identifier reported once for the device and once for the peer, got %d occurrences\n%s",
-			strings.Count(got, "identifier="+otherIdentifier), got)
+	/* The peer's is reported too, and only because it was set -- under its
+	 * own spelling, so a reader can tell which scope a line belongs to
+	 * without tracking position. */
+	if n := strings.Count(got, "\nidentifier="+otherIdentifier); n != 1 {
+		t.Errorf("want the device identifier reported exactly once, got %d\n%s", n, got)
+	}
+	if n := strings.Count(got, "peer_identifier="+otherIdentifier); n != 1 {
+		t.Errorf("want the peer identifier reported exactly once, got %d\n%s", n, got)
 	}
 
 	/* A peer that was never given one must report nothing, or reading the
@@ -257,13 +261,22 @@ func TestUAPIRoundTripsIdentifiers(t *testing.T) {
 	if err := plain.IpcGetOperation(&plainOut); err != nil {
 		t.Fatalf("IpcGetOperation: %v", err)
 	}
-	/* One occurrence only: the device's. The peer contributes none. */
-	if n := strings.Count(plainOut.String(), "identifier="); n != 1 {
-		t.Errorf("want only the device's identifier reported, got %d occurrences\n%s", n, plainOut.String())
+	if n := strings.Count(plainOut.String(), "peer_identifier="); n != 0 {
+		t.Errorf("want no peer identifier reported, got %d occurrences\n%s", n, plainOut.String())
 	}
 
-	if err := device.IpcSet(peerLine(t, peerKey, "identifier=")); err == nil {
+	if err := device.IpcSet(peerLine(t, peerKey, "peer_identifier=")); err == nil {
 		t.Error("an empty peer identifier was accepted")
+	}
+
+	/* The two spellings are now distinct, which restores the safety net every
+	 * other UAPI key has: a misplaced line is an error rather than a silent
+	 * retarget to the wrong scope. */
+	if err := device.IpcSet(peerLine(t, peerKey, "identifier="+otherIdentifier)); err == nil {
+		t.Error("identifier= was accepted in a peer section, so a misplaced device line still retargets a peer")
+	}
+	if err := device.IpcSet("peer_identifier=" + otherIdentifier + "\n"); err == nil {
+		t.Error("peer_identifier= was accepted in the device section")
 	}
 }
 
