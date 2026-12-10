@@ -221,7 +221,7 @@ func TestFailedDigestIsNotTakenAsKeyMaterial(t *testing.T) {
 // snapshot, so an instance that was constructed, written, summed and dropped
 // -- which is every mixHash and every cookieLabelHash -- released nothing.
 func TestEveryHashBackendIsReleasable(t *testing.T) {
-	registerBackend.Do(suitewolf.Register)
+	registerWolfForTest()
 	s, err := suite.Resolve(suitewolf.NameP256, suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256)
 	if err != nil {
 		t.Fatalf("resolving a suite: %v", err)

@@ -35,7 +35,7 @@ func (wideNonceAEAD) Overhead() int  { return MinTransportOverhead }
 // an oversized nonce there takes the process down rather than dropping a
 // packet. Nothing at the call site said receive had not been checked.
 func TestBeginSymmetricSessionChecksBothAEADs(t *testing.T) {
-	registerBackend.Do(suitewolf.Register)
+	registerWolfForTest()
 	base, err := suite.Resolve(suitewolf.NameP256, suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256)
 	if err != nil {
 		t.Fatalf("resolving a suite: %v", err)

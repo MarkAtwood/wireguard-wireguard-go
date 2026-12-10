@@ -8,6 +8,7 @@ package device
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -22,7 +23,7 @@ import (
 // "P-256" to, so a test is not quietly exercising a different backend from
 // production.
 func testKEX() suite.KEX {
-	registerBackend.Do(suitewolf.Register)
+	registerWolfForTest()
 	return suitewolf.P256{}
 }
 
@@ -41,7 +42,7 @@ func (sk *NoisePrivateKey) publicKeyOrFatal(tb testing.TB) NoisePublicKey {
 // wolfCrypt's HMAC-SHA-256, the same one a real device resolves
 // "HKDF-SHA-256" to.
 func testHMAC() hmacFunc {
-	registerBackend.Do(suitewolf.Register)
+	registerWolfForTest()
 	s, err := suite.Resolve(suitewolf.NameP256, suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256)
 	if err != nil {
 		panic("suitewolf did not register its own names: " + err.Error())
@@ -137,3 +138,25 @@ func transportRoundTrip(tb testing.TB, from, to *Keypair, counter uint64, plaint
 		tb.Error("a packet authenticated under the wrong counter")
 	}
 }
+
+// registerWolfForTest installs wolfCrypt's approved primitives for a test that
+// needs them without a device.
+//
+// It has its OWN Once. These call sites used to be registerBackend.Do(...),
+// reaching into the Once that initSuites gates production registration on and
+// handing it a different function. sync.Once.Do runs f only on the first call
+// for that instance and ignores the argument thereafter, so whichever of the
+// call sites ran first decided what the whole test binary registered and the
+// rest became no-ops.
+//
+// Under the default tags that was harmless, because registerSuiteBackends does
+// only suitewolf.Register anyway -- which is why it went unnoticed. Under
+// -tags stockinterop it meant registerSuiteBackends, the sole production
+// caller of suitewolfstock.Register, might never run, so the file whose entire
+// purpose is to make that build differ had no test behind it
+// (WOLFGUARD-AGILITY-ru33.42).
+func registerWolfForTest() {
+	registerWolfOnce.Do(suitewolf.Register)
+}
+
+var registerWolfOnce sync.Once

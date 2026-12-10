@@ -3,6 +3,9 @@
 package device
 
 import (
+	"bytes"
+	"os"
+	"os/exec"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -118,5 +121,53 @@ func TestStockInteropBuildServesStockWithoutHelp(t *testing.T) {
 
 	if got := exchange(t, device, responder, peerOfResponder, peerOfInitiator); string(got.Name()) != StockHandshakeName {
 		t.Errorf("the exchange ran under %q, want the stock construction", got.Name())
+	}
+}
+
+// TestStockRegistrationIsTheProductionWiring asserts that a stockinterop
+// device serves the stock suite with the test registering NOTHING.
+//
+// That is the assertion mxp3.20 had to remove and nothing replaced. The test
+// above registers suitewolfstock itself, deliberately, so that registration
+// order cannot defeat its type assertion -- but the consequence was that
+// registerSuiteBackends, the sole production caller of
+// suitewolfstock.Register, had no test that could fail. Deleting that call
+// from backend_stockinterop.go left the whole suite green
+// (WOLFGUARD-AGILITY-ru33.42).
+//
+// It runs in a subprocess for the one reason that matters: suite registration
+// is package-level, global and last-write-wins, so any assertion made in the
+// shared test binary is at the mercy of whatever ran before it -- which is
+// precisely how mxp3.20's defect arose. A child process running only this test
+// has had nothing else touch the tables, so reaching the stock primitives
+// proves initSuites put them there.
+func TestStockRegistrationIsTheProductionWiring(t *testing.T) {
+	const marker = "WG_STOCK_WIRING_CHILD"
+
+	if os.Getenv(marker) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestStockRegistrationIsTheProductionWiring$", "-test.v")
+		cmd.Env = append(os.Environ(), marker+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("the child process could not reach the stock suite through initSuites alone: %v\n%s", err, out)
+		}
+		if !bytes.Contains(out, []byte("PASS")) {
+			t.Fatalf("the child process did not pass:\n%s", out)
+		}
+		return
+	}
+
+	// --- child: nothing here registers anything ---
+
+	tun := tuntest.NewChannelTUN()
+	device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
+	t.Cleanup(device.Close)
+
+	stock, err := device.AcceptSuite([]byte(StockHandshakeName))
+	if err != nil {
+		t.Fatalf("a stockinterop device cannot accept the stock suite without help: %v", err)
+	}
+	if _, ok := stock.KEX.(suitewolfstock.X25519); !ok {
+		t.Fatalf("the stock suite's key exchange is %T; registerSuiteBackends did not install suitewolfstock", stock.KEX)
 	}
 }
