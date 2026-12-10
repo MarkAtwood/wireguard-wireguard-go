@@ -6,8 +6,12 @@
 package device
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	wolfSSL "github.com/wolfssl/go-wolfssl"
+	"strings"
 	"testing"
 )
 
@@ -25,6 +29,33 @@ func assertEquals(t *testing.T, a, b string) {
 	}
 }
 
+// TestKDF checks the KDF against fixed vectors AND against an independent
+// HKDF built from crypto/hmac in this file.
+//
+// PROVENANCE OF THE TABLE, which had none. The nine digests are HKDF-SHA-256
+// per RFC 5869's construction:
+//
+//	prk = HMAC(key, input)
+//	t0  = HMAC(prk, 0x01)
+//	t1  = HMAC(prk, t0 || 0x02)
+//	t2  = HMAC(prk, t1 || 0x03)
+//
+// They were verified against that recipe computed with Python's hmac and
+// hashlib, outside this tree and without running any of this code. Reproduce
+// with:
+//
+//	python3 -c 'import hmac,hashlib;k=bytes.fromhex("746573742d6b6579746573742d6b6579");i=bytes.fromhex("746573742d696e707574");p=hmac.new(k,i,hashlib.sha256).digest();t0=hmac.new(p,b"\x01",hashlib.sha256).digest();print(t0.hex())'
+//
+// WHY THE CROSS-CHECK IS HERE AS WELL. The table alone is a frozen artifact:
+// correct today, but the next change to the hash invites regenerating it from
+// KDF3's own output, at which point this stops being a check on the KDF and
+// becomes a transcript of it. That matters more here than anywhere else in the
+// tree, because this is the test standing between it and the SHA-384 defect
+// this project already shipped once, where the pseudorandom key was sized
+// from the output length and chaining used a truncated T(1), each end
+// agreeing with itself and with nothing else. crypto/hmac is a second
+// implementation and is not the code under test, so a regenerated table that
+// matched the implementation but not HKDF would now fail.
 func TestKDF(t *testing.T) {
 	tests := []KDFTest{
 		{
@@ -80,5 +111,69 @@ func TestKDF(t *testing.T) {
 		KDF1(testHMAC(), t0[:], key, input)
 		t0s := hex.EncodeToString(t0[:])
 		assertEquals(t, t0s, test.t0)
+	}
+}
+
+// hkdfExpandSHA256 is RFC 5869's expand step over crypto/hmac, written out
+// rather than taken from the code under test.
+//
+// It deliberately does NOT share a line with the implementation: no suite, no
+// hmacFunc, no wolfCrypt. If the two ever disagree, one of them is wrong and
+// the test says which values each produced.
+func hkdfExpandSHA256(t *testing.T, key, input []byte, n int) [][]byte {
+	t.Helper()
+
+	prk := hmac.New(sha256.New, key)
+	prk.Write(input)
+	secret := prk.Sum(nil)
+
+	out := make([][]byte, 0, n)
+	var prev []byte
+	for i := 1; i <= n; i++ {
+		h := hmac.New(sha256.New, secret)
+		h.Write(prev)
+		h.Write([]byte{byte(i)})
+		prev = h.Sum(nil)
+		out = append(out, prev)
+	}
+	return out
+}
+
+// TestKDFMatchesAnIndependentHKDF is the structural half of the guard: the
+// implementation is compared against HKDF built here from crypto/hmac, over
+// inputs the frozen table does not cover.
+func TestKDFMatchesAnIndependentHKDF(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		key   string
+		input string
+	}{
+		{name: "the table's first row", key: "746573742d6b6579746573742d6b6579", input: "746573742d696e707574"},
+		{name: "an empty input", key: "0102030405060708", input: ""},
+		{name: "a key longer than the block", key: strings.Repeat("ab", 100), input: "cafe"},
+		{name: "a single byte of each", key: "00", input: "ff"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			key, err := hex.DecodeString(tt.key)
+			if err != nil {
+				t.Fatalf("key: %v", err)
+			}
+			input, err := hex.DecodeString(tt.input)
+			if err != nil {
+				t.Fatalf("input: %v", err)
+			}
+
+			want := hkdfExpandSHA256(t, key, input, 3)
+
+			var t0, t1, t2 [wolfSSL.WC_SHA256_DIGEST_SIZE]byte
+			if err := KDF3(testHMAC(), t0[:], t1[:], t2[:], key, input); err != nil {
+				t.Fatalf("KDF3: %v", err)
+			}
+			for i, got := range [][]byte{t0[:], t1[:], t2[:]} {
+				if !bytes.Equal(got, want[i]) {
+					t.Errorf("t%d\n  KDF3     %x\n  crypto/hmac %x", i, got, want[i])
+				}
+			}
+		})
 	}
 }

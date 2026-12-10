@@ -24,7 +24,27 @@ import (
 )
 
 // Vectors produced by python-cryptography 41.0.7, an OpenSSL-backed
-// implementation independent of both wolfCrypt and Go, via scratchpad/genvec.py.
+// implementation independent of both wolfCrypt and Go.
+//
+// The recipe is written out here rather than cited as a path. It used to name
+// scratchpad/genvec.py, which is in no commit, so the provenance could not be
+// followed or the numbers regenerated -- for a test whose whole value is
+// having an oracle outside this tree, an unresolvable citation is no better
+// than none.
+//
+// The private scalars below are the literal repeated byte patterns shown.
+// Regenerate the P-256 pair and their shared secret with:
+//
+//	from cryptography.hazmat.primitives.asymmetric import ec
+//	a = ec.derive_private_key(0x1111...11, ec.SECP256R1())
+//	b = ec.derive_private_key(0x2222...22, ec.SECP256R1())
+//	a.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint).hex()
+//	a.exchange(ec.ECDH(), b.public_key()).hex()
+//
+// SHA-256, SHA-384 and HMAC come from hashlib and hmac over the same inputs;
+// AES-256-GCM from cryptography.hazmat.primitives.ciphers.aead.AESGCM with the
+// 16-byte IV this suite uses, which is not RFC 5116's 12 and is why the
+// vectors cannot be taken from a standard test set.
 const (
 	p256PrivA  = "1111111111111111111111111111111111111111111111111111111111111111"
 	p256PubA   = "040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794"

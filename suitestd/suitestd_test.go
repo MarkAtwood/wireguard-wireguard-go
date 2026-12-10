@@ -53,10 +53,21 @@ func lookupKDF(t *testing.T, name string) suite.KDF {
 var allKEXNames = []string{NameX25519, NameP256, NameP384}
 
 // Every vector below was produced by python-cryptography 41.0.7, an
-// OpenSSL-backed implementation independent of Go's, with this script:
-// scratchpad/genvec.py. They exist to catch mis-wiring, a suite resolving to
-// AES-128 where it named AES-256, or to the wrong curve, which a round-trip
-// against our own code could never detect.
+// OpenSSL-backed implementation independent of Go's. They exist to catch
+// mis-wiring, a suite resolving to AES-128 where it named AES-256, or to the
+// wrong curve, which a round trip against our own code could never detect.
+//
+// The recipe is written out rather than cited as a path. It used to name
+// scratchpad/genvec.py, which is in no commit, so the numbers could not be
+// regenerated or the claim checked -- for vectors whose only value is coming
+// from outside this tree, an unresolvable citation is no better than none.
+//
+// The private scalars are the literal byte patterns shown. X25519 and P-256
+// use ec.derive_private_key / X25519PrivateKey.from_private_bytes, their
+// public_bytes in the encoding each constant's name gives, and exchange() for
+// the shared secrets; the AEAD vectors use
+// cryptography.hazmat.primitives.ciphers.aead with the nonce width the suite
+// names.
 const (
 	x25519PrivA  = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 	x25519PubA   = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"
