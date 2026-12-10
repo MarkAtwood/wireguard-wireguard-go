@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"runtime"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
@@ -137,7 +138,10 @@ type sha256Hash struct {
 	err error
 }
 
-var _ hash.Hash = (*sha256Hash)(nil)
+var (
+	_ hash.Hash     = (*sha256Hash)(nil)
+	_ suite.ErrHash = (*sha256Hash)(nil)
+)
 
 // NewSHA256 returns a wolfCrypt-backed SHA-256.
 //
@@ -514,7 +518,10 @@ type sha384Hash struct {
 	err error
 }
 
-var _ hash.Hash = (*sha384Hash)(nil)
+var (
+	_ hash.Hash     = (*sha384Hash)(nil)
+	_ suite.ErrHash = (*sha384Hash)(nil)
+)
 
 // NewSHA384 returns a wolfCrypt-backed SHA-384.
 func NewSHA384() hash.Hash {
@@ -577,7 +584,27 @@ type hmacHash struct {
 	err   error
 }
 
-var _ hash.Hash = (*hmacHash)(nil)
+/* ErrHash and io.Closer are asserted, not assumed.
+ *
+ * Both are reached by interface assertion at a distance and both fail SILENTLY
+ * if this type stops satisfying them. suite.HashErr returns nil for a type
+ * without Err, so a zero digest would be taken as a real one and the handshake
+ * would derive all-zero session keys both peers agree on, which is the failure
+ * suite.go writes out and jd8h.2 fixed. device.closeHash does nothing for a
+ * type without Close, so the C-heap leak jd8h.1 fixed would return, driven by
+ * an unauthenticated sender.
+ *
+ * Renaming Err to Error, dropping it in a refactor, or adding a backend
+ * without it compiles clean and fails no test. jd8h.1 guarded the io.Closer
+ * coupling with a runtime test and claimed the leak could not return
+ * silently; this is the stronger mechanism that was available all along, and
+ * the file already writes exactly this assertion for hash.Hash and
+ * cipher.AEAD. */
+var (
+	_ hash.Hash     = (*hmacHash)(nil)
+	_ suite.ErrHash = (*hmacHash)(nil)
+	_ io.Closer     = (*hmacHash)(nil)
+)
 
 // newHMAC returns a constructor for HMAC over the given wolfCrypt hash type.
 func newHMAC(hashType, size int) func(key []byte) (hash.Hash, error) {

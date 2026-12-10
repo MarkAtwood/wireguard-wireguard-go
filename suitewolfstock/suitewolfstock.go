@@ -247,7 +247,10 @@ type blake2sHash struct {
 	inited bool
 }
 
-var _ hash.Hash = (*blake2sHash)(nil)
+var (
+	_ hash.Hash     = (*blake2sHash)(nil)
+	_ suite.ErrHash = (*blake2sHash)(nil)
+)
 
 // NewBLAKE2s256 is the suite's transcript hash: unkeyed BLAKE2s at 32 bytes.
 func NewBLAKE2s256() hash.Hash {
@@ -374,7 +377,13 @@ type blake2sHMAC struct {
 	err    error
 }
 
-var _ hash.Hash = (*blake2sHMAC)(nil)
+/* Asserted for the same reason as suitewolf's: suite.HashErr returns nil for a
+ * type without Err, so losing it would make a failed digest look like a real
+ * one with nothing failing to compile. */
+var (
+	_ hash.Hash     = (*blake2sHMAC)(nil)
+	_ suite.ErrHash = (*blake2sHMAC)(nil)
+)
 
 // NewBLAKE2sHMAC is the HMAC the key derivation is built from.
 func NewBLAKE2sHMAC(key []byte) (hash.Hash, error) {
