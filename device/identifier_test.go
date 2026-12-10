@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/initialstate"
+	"golang.zx2c4.com/wireguard/suite"
 )
 
 // otherIdentifier is a second fleet's identifier. Nothing about its value
@@ -172,23 +173,60 @@ func TestSetIdentifierRederivesTheAcceptSet(t *testing.T) {
 	}
 	local, _ := device.localSuite()
 
+	/* Chain keys as well as hashes. Only the hashes used to be cloned, which
+	 * made the chain-key invariant below not merely unchecked but uncheckable:
+	 * no pre-SetIdentifier chain key was ever captured
+	 * (WOLFGUARD-AGILITY-ru33.79). */
 	beforeLocal := bytes.Clone(local.State.Hash)
 	beforeSecond := bytes.Clone(second.State.Hash)
+	beforeLocalChain := bytes.Clone(local.State.ChainKey)
+	beforeSecondChain := bytes.Clone(second.State.ChainKey)
 
 	if err := device.SetIdentifier([]byte(otherIdentifier)); err != nil {
 		t.Fatalf("SetIdentifier: %v", err)
 	}
 
-	if bytes.Equal(local.State.Hash, beforeLocal) {
-		t.Error("the local suite's initial state did not move with the identifier")
-	}
-	if bytes.Equal(second.State.Hash, beforeSecond) {
-		t.Error("the second accepted suite's initial state did not move with the identifier")
+	/* Against a fresh derivation, not merely "it moved". The old assertions
+	 * were satisfied by any change, so a SetIdentifier that moved the hash to
+	 * a wrong value passed. The oracle is the one the sibling test in this
+	 * file already uses. */
+	for _, c := range []struct {
+		name  string
+		suite *suite.Suite
+		was   []byte
+	}{
+		{LegacyHandshakeName, local, beforeLocal},
+		{sha384SuiteName, second, beforeSecond},
+	} {
+		want, err := initialstate.Derive(c.suite.NewHash, []byte(c.name), []byte(otherIdentifier))
+		if err != nil {
+			t.Fatalf("deriving the expected state for %q: %v", c.name, err)
+		}
+		if !bytes.Equal(c.suite.State.Hash, want.Hash) {
+			t.Errorf("%q transcript hash = %x, want a derivation under %q = %x",
+				c.name, c.suite.State.Hash, otherIdentifier, want.Hash)
+		}
+		if bytes.Equal(c.suite.State.Hash, c.was) {
+			t.Errorf("%q initial state did not move with the identifier", c.name)
+		}
 	}
 
 	/* The chain key is H(name) and has no identifier in it, so it must not
 	 * move. If it did, the identifier would be separating keys rather than
-	 * only the transcript, and the AEAD key would change with it. */
+	 * only the transcript, and the AEAD key would change with it.
+	 *
+	 * This was prose only: the three statements that used to follow it
+	 * re-accepted the suite and compared the device's reported identifier,
+	 * neither of which touches a chain key. */
+	if !bytes.Equal(local.State.ChainKey, beforeLocalChain) {
+		t.Errorf("the local suite's chain key moved with the identifier: %x, was %x",
+			local.State.ChainKey, beforeLocalChain)
+	}
+	if !bytes.Equal(second.State.ChainKey, beforeSecondChain) {
+		t.Errorf("the second suite's chain key moved with the identifier: %x, was %x",
+			second.State.ChainKey, beforeSecondChain)
+	}
+
 	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
 		t.Fatalf("re-accepting: %v", err)
 	}
