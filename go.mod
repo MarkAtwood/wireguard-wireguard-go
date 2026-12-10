@@ -16,15 +16,18 @@ require (
 	golang.org/x/time v0.0.0-20220210224613-90d013bbcef8 // indirect
 )
 
-// go-wolfssl is pinned to branch pinned-for-wolfguard @ 219c965 in a dedicated
-// worktree, not to ~/GIT/go-wolfssl, so builds do not drift with that clone.
+// go-wolfssl is pinned as the third_party/go-wolfssl submodule, at commit
+// 219c965 of branch pinned-for-wolfguard on github.com/MarkAtwood/wolfssl-go-wolfssl.
 // That branch is master plus a commit fixing kyber.go to include wc_mlkem.h,
 // a commit building against a current wolfSSL, and a commit letting a
 // zero-length ChaCha20-Poly1305 update advance the AEAD state, without which
 // no empty payload can be authenticated and so no keepalive can be sent.
 // Reconciling the fork with upstream is tracked separately; see the bead.
 //
-// The replace points at a path rather than a revision, so this comment is the
-// only record of which revision that is. It was already a revision stale when
-// the stock suite landed, which is how it came to be checked.
-replace github.com/wolfssl/go-wolfssl => /home/langwei/WORKTREES/go-wolfssl/pinned-for-wolfguard
+// The submodule, not this comment, is the record of which revision that is:
+// the gitlink pins the exact commit and .gitmodules pins the URL, so
+// `git clone --recurse-submodules` reproduces the build on any machine. The
+// replace still names a directory because go cannot replace a module with a
+// fork whose own go.mod declares the upstream path; the directory is now
+// inside the tree rather than one developer's home.
+replace github.com/wolfssl/go-wolfssl => ./third_party/go-wolfssl

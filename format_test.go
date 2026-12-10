@@ -22,7 +22,18 @@ func TestFormatting(t *testing.T) {
 			t.Errorf("unable to walk %s: %v", path, err)
 			return nil
 		}
-		if d.IsDir() || filepath.Ext(path) != ".go" {
+		// third_party holds the pinned go-wolfssl submodule, whose Go files
+		// are upstream's and are not this repository's to format. Skipping
+		// the whole directory keeps the check over every file this repository
+		// authors; reformatting a submodule's examples in place would make
+		// the pin dirty and the gitlink unreproducible.
+		if d.IsDir() {
+			if path == "third_party" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
 			return nil
 		}
 		wg.Add(1)
