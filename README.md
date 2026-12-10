@@ -1,73 +1,192 @@
-# Go Implementation of [WireGuard](https://www.wireguard.com/)
+# wolfGuard-Go: crypto-agile [WireGuard](https://www.wireguard.com/) in Go
 
-This is an implementation of WireGuard in Go.
+A userspace WireGuard daemon with a selectable cryptographic suite. Stock
+WireGuard hardcodes Curve25519 + BLAKE2s + ChaCha20-Poly1305. wolfGuard-Go also
+runs FIPS-approved suites on NIST P-256, HKDF-SHA-256/384 and AES-256-GCM. The
+suite travels by name in the handshake, so peers agree on it with no prior
+negotiation. Cryptography comes from [wolfSSL](https://www.wolfssl.com/)
+(`libwolfssl`), not Go's standard library.
 
 ## Usage
 
-Most Linux kernel WireGuard users are used to adding an interface with `ip link add wg0 type wireguard`. With wireguard-go, instead simply run:
-
 ```
-$ wireguard-go wg0
-```
-
-This will create an interface and fork into the background. To remove the interface, use the usual `ip link del wg0`, or if your system does not support removing interfaces directly, you may instead remove the control socket via `rm -f /var/run/wireguard/wg0.sock`, which will result in wireguard-go shutting down.
-
-To run wireguard-go without forking to the background, pass `-f` or `--foreground`:
-
-```
-$ wireguard-go -f wg0
+$ wolfguard-go wg0            # create wg0, fork into the background
+$ wolfguard-go -f wg0         # run in the foreground instead
+$ ip link del wg0             # remove the interface
 ```
 
-When an interface is running, you may use [`wg(8)`](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8) to configure it, as well as the usual `ip(8)` and `ifconfig(8)` commands.
+On systems that cannot remove an interface directly, delete the control socket
+instead: `rm -f /var/run/wireguard/wg0.sock`.
 
-To run with more logging you may set the environment variable `LOG_LEVEL=debug`.
+Keys, peers, endpoints, allowed IPs and preshared keys are configured with
+[`wg(8)`](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8) and `ip(8)`,
+exactly as with stock WireGuard:
 
-## Platforms
+```
+$ wg set wg0 private-key ./private-key listen-port 51820 \
+      peer <PUBLIC-KEY> allowed-ips 10.0.0.2/32 endpoint 198.51.100.2:51820
+$ ip address add 10.0.0.1/24 dev wg0
+$ ip link set up dev wg0
+```
 
-### Linux
+Set `LOG_LEVEL=debug` (or `error`, `silent`) for logging. With no suite
+configured, the device runs the deployed FIPS suite and interoperates like any
+WireGuard peer that speaks it.
 
-This will run on Linux; however you should instead use the kernel module, which is faster and better integrated into the OS. See the [installation page](https://www.wireguard.com/install/) for instructions.
+## Suites
 
-### macOS
+A suite names a key exchange, a key-derivation hash, and an AEAD. Two suites
+are frozen: they carry no name on the wire and every device accepts them.
 
-This runs on macOS using the utun driver. It does not yet support sticky sockets, and won't support fwmarks because of Darwin limitations. Since the utun driver cannot have arbitrary interface names, you must either use `utun[0-9]+` for an explicit interface name or `utun` to have the kernel select one for you. If you choose `utun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
+| Suite | Key exchange | Hash | AEAD |
+|---|---|---|---|
+| `Noise_IKpsk2_SECP256R1_AesGcm_SHA256` | P-256 | SHA-256 | AES-256-GCM |
+| `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` | Curve25519 | BLAKE2s | ChaCha20-Poly1305 |
 
-### Windows
+The first is wolfGuard's deployed FIPS suite and the default. The second is
+stock WireGuard's suite and is absent from a default build (see *Building*).
 
-This runs on Windows, but you should instead use it from the more [fully featured Windows app](https://git.zx2c4.com/wireguard-windows/about/), which uses this as a module.
+Any other suite is a dynamic name: a leading colon and three primitives.
 
-### FreeBSD
+```
+:P-256:HKDF-SHA-384:AEAD_AES_256_GCM
+```
 
-This will run on FreeBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_USER_COOKIE`.
+The default build offers these primitives:
 
-### OpenBSD
+| Field | Values |
+|---|---|
+| Key exchange | `P-256` |
+| Hash | `HKDF-SHA-256`, `HKDF-SHA-384` |
+| AEAD | `AEAD_AES_256_GCM` |
 
-This will run on OpenBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_RTABLE`. Since the tun driver cannot have arbitrary interface names, you must either use `tun[0-9]+` for an explicit interface name or `tun` to have the program select one for you. If you choose `tun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
+A `stockinterop` build adds `X25519`, `HKDF-BLAKE2S-256` and
+`AEAD_CHACHA20_POLY1305`.
+
+A device's static key is on one curve, so one interface serves one curve: run
+separate interfaces for P-256 and Curve25519. A suite must be accepted before a
+device initiates with it or pins a peer to it.
+
+## Selecting a suite
+
+Four keys on the control socket at `/var/run/wireguard/<interface>.sock`
+configure suites. `wg(8)` does not set them.
+
+| Key | Scope | Effect |
+|---|---|---|
+| `accept_suite=<name>` | device | serve this suite |
+| `unaccept_suite=<name>` | device | stop serving it |
+| `local_suite=<name>` | device | the suite this device initiates with |
+| `suite=<name>` | peer | pin one peer to an accepted suite |
+
+```
+$ printf 'set=1\naccept_suite=:P-256:HKDF-SHA-384:AEAD_AES_256_GCM\nlocal_suite=:P-256:HKDF-SHA-384:AEAD_AES_256_GCM\n\n' \
+      | nc -U -q1 /var/run/wireguard/wg0.sock
+errno=0
+```
+
+## Interoperability
+
+- A default (FIPS) build interoperates with any wolfGuard peer, userspace or
+  kernel, on a shared P-256 suite. It does not interoperate with stock
+  WireGuard.
+- A `stockinterop` build also interoperates with stock WireGuard on
+  `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`.
+
+## Post-quantum
+
+wolfGuard-Go is post-quantum confidential today: set a preshared key.
+
+```
+$ wg set wg0 peer <PUBLIC-KEY> preshared-key ./psk
+```
+
+A network adversary can record your encrypted traffic now and keep it, waiting
+for a quantum computer able to break the public-key mathematics that WireGuard
+uses to agree a session key. This is called harvest-now, decrypt-later: the
+Diffie-Hellman exchange at the start of each handshake (Curve25519 or P-256) is
+the part a quantum computer eventually defeats, and when it does, everything the
+adversary stored becomes readable.
+
+A preshared key closes that window. It is a 32-byte secret you share with a peer
+out of band, and wolfGuard mixes it into every handshake. Quantum computers do
+not meaningfully weaken a secret that size, so an adversary who has recovered
+every Diffie-Hellman value is still missing an input the session key cannot be
+derived without. The key is never sent on the wire, and if the two ends disagree
+the handshake is refused rather than proceeding unprotected. This works on any
+suite, with no change to the wire format.
+
+This is confidentiality, not authentication: a quantum adversary could still
+impersonate a peer, but cannot read traffic it recorded.
+
+To avoid distributing and rotating preshared keys by hand, run a WireGuard
+preshared-key orchestrator that performs its own post-quantum key exchange and
+sets and rolls the key for you. The protection above is unchanged; the
+orchestrator only removes the manual key management.
+
+An in-protocol ML-KEM key exchange, which would fold that step into the
+handshake itself, is planned but not yet available. The suite naming reserves
+hybrid names such as `P-256+ML-KEM-512` for it.
 
 ## Building
 
-This requires an installation of the latest version of [Go](https://go.dev/).
+Requires a recent [Go](https://go.dev/) toolchain, a C compiler, and an
+installed wolfSSL (`libwolfssl` with headers). The crypto backend is a
+submodule, so clone with `--recurse-submodules`:
 
 ```
-$ git clone https://git.zx2c4.com/wireguard-go
-$ cd wireguard-go
-$ make
+$ git clone --recurse-submodules <repository-url> wolfguard-go
+$ cd wolfguard-go
+$ make                              # produces ./wolfguard-go
+$ make install                      # installs to $(DESTDIR)$(PREFIX)/bin
 ```
+
+Already cloned without submodules? Run `git submodule update --init
+--recursive` once.
+
+| Build | Command | Suites | FIPS | wolfSSL |
+|---|---|---|---|---|
+| Default | `make` | P-256 (SHA-256/384, AES-256-GCM) | approved primitives only | standard, or FIPS-validated for a FIPS deployment |
+| Stock interop | `go build -tags stockinterop` | adds the stock Curve25519 suite | no | `--enable-all-nonfips-crypto` |
+
+The `stockinterop` build is not a FIPS build and must not be shipped as one.
+The default build does not contain the non-approved primitives at all.
+
+## Platforms
+
+Userspace; runs anywhere Go and wolfSSL do. The per-OS notes concern the TUN
+device, not the cryptography.
+
+- **Linux.** Runs. The in-kernel WireGuard module is faster where available;
+  this is the portable userspace option.
+- **macOS.** Uses the utun driver; no sticky sockets, no fwmark. Use an
+  interface name of `utun[0-9]+`, or `utun` to let the kernel choose (written
+  to `WG_TUN_NAME_FILE` if set).
+- **Windows.** Runs, but prefer the [Windows
+  app](https://git.zx2c4.com/wireguard-windows/about/), which uses this as a
+  module.
+- **FreeBSD.** Runs; no sticky sockets. Fwmark maps to `SO_USER_COOKIE`.
+- **OpenBSD.** Runs; no sticky sockets. Fwmark maps to `SO_RTABLE`. Use a
+  `tun[0-9]+` name, or `tun` to let the program choose (written to
+  `WG_TUN_NAME_FILE` if set).
 
 ## License
 
+A fork of [wireguard-go](https://git.zx2c4.com/wireguard-go/); the original
+license applies.
+
     Copyright (C) 2017-2023 WireGuard LLC. All Rights Reserved.
-    
+
     Permission is hereby granted, free of charge, to any person obtaining a copy of
     this software and associated documentation files (the "Software"), to deal in
     the Software without restriction, including without limitation the rights to
     use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
     of the Software, and to permit persons to whom the Software is furnished to do
     so, subject to the following conditions:
-    
+
     The above copyright notice and this permission notice shall be included in all
     copies or substantial portions of the Software.
-    
+
     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
