@@ -65,7 +65,7 @@ func TestSuiteWithAnotherKeyExchangeIsRefused(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			// Accepting it is refused, since it could never complete and would
 			// take a message-length routing slot.
-			if _, err := device.AcceptSuite([]byte(c.suite), []byte(LegacyIdentifier)); !errors.Is(err, errStaticIdentityKEX) {
+			if _, err := device.AcceptSuite([]byte(c.suite)); !errors.Is(err, errStaticIdentityKEX) {
 				t.Errorf("AcceptSuite error = %v, want %v", err, errStaticIdentityKEX)
 			}
 
@@ -107,7 +107,7 @@ func TestMovingAPeerKeepsItsSharedSecret(t *testing.T) {
 	device := randDevice(t)
 	defer device.Close()
 
-	sha384, err := device.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier))
+	sha384, err := device.AcceptSuite([]byte(sha384SuiteName))
 	if err != nil {
 		t.Fatalf("AcceptSuite: %v", err)
 	}

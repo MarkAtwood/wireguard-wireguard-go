@@ -36,7 +36,7 @@ func TestStockInteropBuildServesStockWithoutHelp(t *testing.T) {
 	device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
 	t.Cleanup(device.Close)
 
-	if _, err := device.AcceptSuite([]byte(StockHandshakeName), []byte(LegacyIdentifier)); err != nil {
+	if _, err := device.AcceptSuite([]byte(StockHandshakeName)); err != nil {
 		t.Fatalf("a stockinterop build could not accept the stock suite: %v", err)
 	}
 	if err := device.SetLocalSuite(StockHandshakeName); err != nil {
@@ -76,7 +76,7 @@ func TestStockInteropBuildServesStockWithoutHelp(t *testing.T) {
 	rtun := tuntest.NewChannelTUN()
 	responder := NewDevice(rtun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
 	t.Cleanup(responder.Close)
-	if _, err := responder.AcceptSuite([]byte(StockHandshakeName), []byte(LegacyIdentifier)); err != nil {
+	if _, err := responder.AcceptSuite([]byte(StockHandshakeName)); err != nil {
 		t.Fatalf("the responder could not accept the stock suite: %v", err)
 	}
 	if err := responder.SetLocalSuite(StockHandshakeName); err != nil {

@@ -36,7 +36,7 @@ func TestMigrationResponderServesTwoLiveSuites(t *testing.T) {
 	}
 
 	legacy, legacyLayout := device.localSuite()
-	sha384, err := device.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier))
+	sha384, err := device.AcceptSuite([]byte(sha384SuiteName))
 	if err != nil {
 		t.Fatalf("accepting the second suite: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestTwoSuitesHandshakeEndToEnd(t *testing.T) {
 	responder := randDevice(t)
 	defer responder.Close()
 
-	sha384Responder, err := responder.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier))
+	sha384Responder, err := responder.AcceptSuite([]byte(sha384SuiteName))
 	if err != nil {
 		t.Fatalf("the responder could not accept the SHA-384 suite: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestTwoSuitesHandshakeEndToEnd(t *testing.T) {
 			 * the response back by length. */
 			var pinned *suite.Suite
 			if c.pin != nil {
-				pinned, err = initiator.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier))
+				pinned, err = initiator.AcceptSuite([]byte(sha384SuiteName))
 				if err != nil {
 					t.Fatalf("the initiator could not accept the SHA-384 suite: %v", err)
 				}
@@ -387,11 +387,11 @@ func TestTransportIsDrivenByTheSuitesAEAD(t *testing.T) {
 	// The responder serves the deployed suite and the ChaCha20 one at once,
 	// which is the mid-migration state. The initiator accepts it too, since it
 	// has to route the response back by length.
-	chachaOnResponder, err := responder.AcceptSuite([]byte(chachaSuiteName), []byte(LegacyIdentifier))
+	chachaOnResponder, err := responder.AcceptSuite([]byte(chachaSuiteName))
 	if err != nil {
 		t.Fatalf("the responder could not accept the ChaCha20 suite: %v", err)
 	}
-	chachaOnInitiator, err := initiator.AcceptSuite([]byte(chachaSuiteName), []byte(LegacyIdentifier))
+	chachaOnInitiator, err := initiator.AcceptSuite([]byte(chachaSuiteName))
 	if err != nil {
 		t.Fatalf("the initiator could not accept the ChaCha20 suite: %v", err)
 	}
@@ -487,7 +487,7 @@ func TestTwoDevicePingUnderChaCha20(t *testing.T) {
 	for i := range pair {
 		dev := pair[i].dev
 
-		s, err := dev.AcceptSuite([]byte(chachaSuiteName), []byte(LegacyIdentifier))
+		s, err := dev.AcceptSuite([]byte(chachaSuiteName))
 		if err != nil {
 			t.Fatalf("device %d could not accept the ChaCha20 suite: %v", i, err)
 		}

@@ -273,7 +273,7 @@ func testSuite(tb testing.TB, name string) (*suite.Suite, wire.Layout) {
 	if err := device.initSuites(); err != nil {
 		tb.Fatalf("initSuites: %v", err)
 	}
-	s, err := device.AcceptSuite([]byte(name), []byte(LegacyIdentifier))
+	s, err := device.AcceptSuite([]byte(name))
 	if err != nil {
 		tb.Fatalf("accepting %q: %v", name, err)
 	}

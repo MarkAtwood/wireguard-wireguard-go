@@ -254,7 +254,24 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 // mid-migration can serve both the old suite and the new one.
 //
 // It refuses a suite whose message lengths collide with one already accepted.
-func (device *Device) AcceptSuite(name, identifier []byte) (*suite.Suite, error) {
+// The identifier is NOT a parameter. It is a property of the device, read
+// under the same acquisition of the suites lock that the derivation and the
+// insertion happen under.
+//
+// Taking it from the caller was a race: the UAPI path read it through
+// deviceIdentifier(), which acquires and releases the suites lock, and then
+// called this, which acquires it again. A SetIdentifier landing between the
+// two re-derived every already-accepted suite under the new identifier and
+// stored it, after which this one derived the newcomer under the old one. The
+// result was a single suite in the accept set whose transcript state disagreed
+// with every other suite and with device.suites.identifier, which nothing
+// detects and which shows up only as handshakes in that one suite never
+// authenticating, against a configuration that looks correct.
+//
+// A per-suite identifier is not the model either: SetIdentifier re-derives the
+// whole accept set under one value, so a suite accepted under a different one
+// would be undone by the next SetIdentifier anyway.
+func (device *Device) AcceptSuite(name []byte) (*suite.Suite, error) {
 	/* Static identity before suites, which is the order SetPrivateKey takes
 	 * them in: it holds the identity while asking the device for its suite. */
 	device.staticIdentity.RLock()
@@ -263,7 +280,7 @@ func (device *Device) AcceptSuite(name, identifier []byte) (*suite.Suite, error)
 	device.suites.Lock()
 	defer device.suites.Unlock()
 
-	s, err := device.resolveSuite(name, identifier)
+	s, err := device.resolveSuite(name, device.identifierLocked())
 	if err != nil {
 		return nil, fmt.Errorf("accepting suite %q: %w", name, err)
 	}

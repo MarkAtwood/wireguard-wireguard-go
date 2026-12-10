@@ -59,7 +59,7 @@ func stockDevice(tb testing.TB) (*Device, *suite.Suite, wire.Layout) {
 	device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
 	tb.Cleanup(device.Close)
 
-	if _, err := device.AcceptSuite([]byte(StockHandshakeName), []byte(LegacyIdentifier)); err != nil {
+	if _, err := device.AcceptSuite([]byte(StockHandshakeName)); err != nil {
 		tb.Fatalf("accepting the stock suite: %v", err)
 	}
 	if err := device.SetLocalSuite(StockHandshakeName); err != nil {

@@ -164,7 +164,7 @@ func TestGarbageInitiationCostsOneScalarMultiplication(t *testing.T) {
 			defer device.Close()
 
 			if live == 2 {
-				if _, err := device.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier)); err != nil {
+				if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
 					t.Fatalf("accepting a second suite: %v", err)
 				}
 			}
@@ -420,7 +420,7 @@ func TestMAC1IsNoOracleForTheAcceptSet(t *testing.T) {
 	 * verify and reach the one scalar multiplication. Without this the zero
 	 * above would be consistent with the packet being malformed, and the test
 	 * would be asserting nothing about the accept set. */
-	if _, err := device.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier)); err != nil {
+	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
 		t.Fatalf("accepting the suite that was only resolved: %v", err)
 	}
 	countSharedSecrets(t, device, &calls)

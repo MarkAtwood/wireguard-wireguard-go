@@ -69,7 +69,7 @@ func TestSetPrivateKeyDropsSuitesTheIdentityCannotServe(t *testing.T) {
 
 	device := keylessDevice(t)
 
-	foreign, err := device.AcceptSuite([]byte(foreignCurveSuiteName), []byte(LegacyIdentifier))
+	foreign, err := device.AcceptSuite([]byte(foreignCurveSuiteName))
 	if err != nil {
 		t.Fatalf("accepting a suite before the private key: %v", err)
 	}

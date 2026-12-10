@@ -393,7 +393,7 @@ func TestAcceptSuiteAdmitsSamePrimitivesUnderADynamicName(t *testing.T) {
 
 	// Same primitives as the legacy suite, written as a dynamic name.
 	same := ":P-256:HKDF-SHA-256:AEAD_AES_256_GCM"
-	dynamic, err := device.AcceptSuite([]byte(same), []byte(LegacyIdentifier))
+	dynamic, err := device.AcceptSuite([]byte(same))
 	if err != nil {
 		t.Fatalf("AcceptSuite(%q): %v", same, err)
 	}
@@ -449,7 +449,7 @@ func TestAcceptSuiteAllowsDifferentLengths(t *testing.T) {
 	}
 
 	sha384 := ":P-256:HKDF-SHA-384:AEAD_AES_256_GCM"
-	s, err := device.AcceptSuite([]byte(sha384), []byte(LegacyIdentifier))
+	s, err := device.AcceptSuite([]byte(sha384))
 	if err != nil {
 		t.Fatalf("AcceptSuite: %v", err)
 	}
@@ -504,10 +504,10 @@ func TestReacceptingTheSameSuiteIsNotACollision(t *testing.T) {
 	}
 
 	sha384 := []byte(":P-256:HKDF-SHA-384:AEAD_AES_256_GCM")
-	if _, err := device.AcceptSuite(sha384, []byte(LegacyIdentifier)); err != nil {
+	if _, err := device.AcceptSuite(sha384); err != nil {
 		t.Fatalf("first AcceptSuite: %v", err)
 	}
-	if _, err := device.AcceptSuite(sha384, []byte(LegacyIdentifier)); err != nil {
+	if _, err := device.AcceptSuite(sha384); err != nil {
 		t.Errorf("re-accepting the same suite failed: %v", err)
 	}
 }

@@ -7,7 +7,9 @@ package device
 
 import (
 	"bytes"
+	"golang.zx2c4.com/wireguard/initialstate"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -161,7 +163,7 @@ func TestSetIdentifierRederivesTheAcceptSet(t *testing.T) {
 	device := randDevice(t)
 	defer device.Close()
 
-	second, err := device.AcceptSuite([]byte(sha384SuiteName), []byte(LegacyIdentifier))
+	second, err := device.AcceptSuite([]byte(sha384SuiteName))
 	if err != nil {
 		t.Fatalf("AcceptSuite: %v", err)
 	}
@@ -184,7 +186,7 @@ func TestSetIdentifierRederivesTheAcceptSet(t *testing.T) {
 	/* The chain key is H(name) and has no identifier in it, so it must not
 	 * move. If it did, the identifier would be separating keys rather than
 	 * only the transcript, and the AEAD key would change with it. */
-	if _, err := device.AcceptSuite([]byte(sha384SuiteName), []byte(otherIdentifier)); err != nil {
+	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
 		t.Fatalf("re-accepting: %v", err)
 	}
 	if got, want := device.deviceIdentifier(), []byte(otherIdentifier); !bytes.Equal(got, want) {
@@ -261,5 +263,91 @@ func TestUAPIRoundTripsIdentifiers(t *testing.T) {
 
 	if err := device.IpcSet(peerLine(t, peerKey, "identifier=")); err == nil {
 		t.Error("an empty peer identifier was accepted")
+	}
+}
+
+// TestAcceptSuiteUnderConcurrentSetIdentifier is the regression guard for a
+// suite accepted under a stale identifier.
+//
+// AcceptSuite used to take the identifier as a parameter, and the UAPI path
+// read it through deviceIdentifier(), which acquires and releases the suites
+// lock, before calling AcceptSuite, which acquires it again. A SetIdentifier
+// landing between the two re-derived every already-accepted suite under the
+// new value, and then AcceptSuite inserted the newcomer derived under the old
+// one.
+//
+// NOTE that -race cannot find this. Both accesses were individually, correctly
+// locked; what was missing was atomicity across the pair. So the assertion is
+// on the end state: every accepted suite's transcript state must match a fresh
+// derivation under the identifier the device now reports. A suite left behind
+// by a concurrent change does not.
+func TestAcceptSuiteUnderConcurrentSetIdentifier(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	const rounds = 200
+	identifiers := [][]byte{[]byte(LegacyIdentifier), []byte("another.identifier")}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			if err := device.SetIdentifier(identifiers[i%len(identifiers)]); err != nil {
+				t.Errorf("SetIdentifier: %v", err)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			// Accept and retire repeatedly, so the newcomer is derived again
+			// and again while the identifier moves underneath.
+			if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+				t.Errorf("AcceptSuite: %v", err)
+				return
+			}
+			if err := device.UnacceptSuite(sha384SuiteName); err != nil {
+				t.Errorf("UnacceptSuite: %v", err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	// Settle on one identifier and accept the suite a final time, so the
+	// accept set holds more than the seeded entry.
+	if err := device.SetIdentifier(identifiers[1]); err != nil {
+		t.Fatalf("SetIdentifier: %v", err)
+	}
+	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+		t.Fatalf("AcceptSuite: %v", err)
+	}
+
+	id := device.deviceIdentifier()
+	accepted, _ := device.suiteConfig()
+	if len(accepted) < 2 {
+		t.Fatalf("only %d suites accepted, so this proves little", len(accepted))
+	}
+	for _, name := range accepted {
+		s, ok := device.acceptedSuite(name)
+		if !ok {
+			t.Fatalf("%q is listed but not accepted", name)
+		}
+		want, err := initialstate.Derive(s.NewHash, []byte(name), id)
+		if err != nil {
+			t.Fatalf("deriving the expected state for %q: %v", name, err)
+		}
+		if !bytes.Equal(s.State.Hash, want.Hash) {
+			t.Errorf("%q has a transcript hash derived from a different identifier than %q the device reports",
+				name, id)
+		}
+		if !bytes.Equal(s.State.ChainKey, want.ChainKey) {
+			t.Errorf("%q has a chain key that disagrees with a fresh derivation", name)
+		}
 	}
 }

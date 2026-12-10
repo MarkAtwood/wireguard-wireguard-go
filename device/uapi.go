@@ -286,7 +286,7 @@ func (device *Device) handleDeviceLine(key, value string) error {
 
 	case "accept_suite":
 		device.log.Verbosef("UAPI: Accepting suite %q", value)
-		if _, err := device.AcceptSuite([]byte(value), device.deviceIdentifier()); err != nil {
+		if _, err := device.AcceptSuite([]byte(value)); err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to accept suite %q: %w", value, err)
 		}
 
