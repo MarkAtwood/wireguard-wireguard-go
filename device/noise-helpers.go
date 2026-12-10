@@ -248,6 +248,16 @@ var errInvalidPublicKey = errors.New("invalid public key")
  * how the AEAD is called greps this file.
  */
 
+// errAEADConstruction marks a failure to BUILD the suite's AEAD rather than a
+// failure to authenticate with it.
+//
+// The two arrive through one return and are not the same kind of event. A
+// libwolfssl built without the suite's algorithm answers NOT_COMPILED_IN from
+// NewAEAD, which is this build's defect and the thing an operator needs told;
+// aead.Open failing is the packet's problem and must tell a sender nothing. A
+// caller that reports both at the same level reports one of them wrongly.
+var errAEADConstruction = errors.New("constructing the suite's aead")
+
 // aeadSeal encrypts with the suite's AEAD under the all-zero nonce the
 // handshake uses, returning ciphertext with the tag appended.
 //
@@ -259,16 +269,6 @@ var errInvalidPublicKey = errors.New("invalid public key")
 // LENGTH comes from the AEAD rather than from a constant: deployed wolfGuard
 // uses a 16-byte IV with AES-GCM, while ChaCha20-Poly1305 takes 12 and has no
 // 16-byte variant, so a fixed-size nonce cannot serve both.
-// errAEADConstruction marks a failure to BUILD the suite's AEAD rather than a
-// failure to authenticate with it.
-//
-// The two arrive through one return and are not the same kind of event. A
-// libwolfssl built without the suite's algorithm answers NOT_COMPILED_IN from
-// NewAEAD, which is this build's defect and the thing an operator needs told;
-// aead.Open failing is the packet's problem and must tell a sender nothing. A
-// caller that reports both at the same level reports one of them wrongly.
-var errAEADConstruction = errors.New("constructing the suite's aead")
-
 func aeadSeal(s *suite.Suite, key, plaintext, aad []byte) (out []byte, err error) {
 	if s == nil {
 		return nil, errNoSuite

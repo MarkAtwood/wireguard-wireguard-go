@@ -119,11 +119,6 @@ const (
 	MaxTransportOverhead = 16
 )
 
-/* checkTransportAEAD refuses an AEAD the transport buffers cannot describe.
- *
- * It runs once per session rather than per packet. Without it a suite outside
- * these bounds would either overrun a buffer sized from the constants or, in
- * the case of a nonce shorter than the counter, panic in a data-path worker. */
 // trialSeal finds out whether a backend can encrypt at all, converting the
 // panic cipher.AEAD's contract requires into an error.
 //
@@ -180,6 +175,11 @@ func trialSeal(name []byte, a cipher.AEAD) (err error) {
 	return nil
 }
 
+/* checkTransportAEAD refuses an AEAD the transport buffers cannot describe.
+ *
+ * It runs once per session rather than per packet. Without it a suite outside
+ * these bounds would either overrun a buffer sized from the constants or, in
+ * the case of a nonce shorter than the counter, panic in a data-path worker. */
 func checkTransportAEAD(name []byte, a cipher.AEAD) error {
 	if n := a.Overhead(); n < MinTransportOverhead || n > MaxTransportOverhead {
 		return fmt.Errorf("suite %q has a %d byte aead tag, this build is built for %d to %d: %w",
@@ -459,6 +459,15 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	return &msg, nil
 }
 
+// errRejected marks a refusal the PACKET caused: a field of the wrong length,
+// an AEAD that does not authenticate, an unknown peer, a replay, a flood.
+//
+// It separates "this datagram is not for us, or is forged" from "this build or
+// configuration is broken". The first is reachable by anyone who can send a
+// packet and so must not reach a log level that is on by default; the second
+// is ours and must.
+var errRejected = errors.New("initiation rejected")
+
 // ConsumeMessageInitiation validates an initiation received under suite s and
 // returns the peer it came from.
 //
@@ -472,17 +481,6 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 // pinned to for initiating. A peer part-way through a migration may still
 // initiate with the old suite, and the response has to answer in the suite the
 // initiation was sent in.
-// errRejected marks a refusal the PACKET caused: a field of the wrong length,
-// an AEAD that does not authenticate, an unknown peer, a replay, a flood.
-//
-// It separates "this datagram is not for us, or is forged" from "this build or
-// configuration is broken". The first is reachable by anyone who can send a
-// packet and so must not reach a log level that is on by default; the second
-// is ours and must.
-var errRejected = errors.New("initiation rejected")
-
-// ConsumeMessageInitiation validates an inbound initiation and, if it
-// authenticates, returns the peer it came from.
 //
 // The signature is upstream's, returning only *Peer, so the reason for a
 // refusal is reported here rather than to the caller. It is logged ONCE and at
