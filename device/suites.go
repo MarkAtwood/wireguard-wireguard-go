@@ -689,13 +689,25 @@ func (device *Device) SetIdentifier(identifier []byte) error {
 	return nil
 }
 
-// registerBackend installs the wolfCrypt implementations into the suite
-// package's tables, once per process.
+// registerBackend runs registerSuiteBackends once per process. What that
+// installs, and why it is an explicit call rather than an import side effect,
+// is documented where it is defined: backend_default.go and, under the
+// stockinterop tag, backend_stockinterop.go.
 //
-// This is what makes the FIPS suite a FIPS path. Without it the suite package's
-// stdlib backends would be used, which compute the same answers but not inside
-// the validated module. It is explicit rather than an import side effect so
-// that which cryptography a build uses is a visible decision.
+// This used to carry a function's doc comment -- the mxp3.3 shape at a new
+// site -- and the claim inside it was the INVERSE of the design: "without it
+// the suite package's stdlib backends would be used". There is no such
+// fallback. The suite package's dispatch tables start empty and it implements
+// no cryptography at all, so without registration Resolve returns
+// ErrUnknownKEX, ErrUnknownKDF or ErrUnknownAEAD and nothing resolves. The
+// stdlib backends live in suitestd, which only test files import.
+//
+// That mattered in the dangerous direction: the FIPS property of the default
+// build is that the non-approved primitives are not IN the binary, because the
+// package implementing them is not imported. A comment at the registration
+// hook saying a FIPS build could fall back to non-validated stdlib crypto
+// invites exactly the simplification that would break it
+// (WOLFGUARD-AGILITY-ru33.4).
 var registerBackend sync.Once
 
 // initSuites registers the legacy suite and makes it the local one.
