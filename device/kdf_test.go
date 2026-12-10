@@ -40,9 +40,9 @@ func assertEquals(t *testing.T, a, b string) {
 //	t1  = HMAC(prk, t0 || 0x02)
 //	t2  = HMAC(prk, t1 || 0x03)
 //
-// They were verified against that recipe computed with Python's hmac and
+// All three rows were verified against that recipe with Python's hmac and
 // hashlib, outside this tree and without running any of this code. Reproduce
-// with:
+// the first with:
 //
 //	python3 -c 'import hmac,hashlib;k=bytes.fromhex("746573742d6b6579746573742d6b6579");i=bytes.fromhex("746573742d696e707574");p=hmac.new(k,i,hashlib.sha256).digest();t0=hmac.new(p,b"\x01",hashlib.sha256).digest();print(t0.hex())'
 //
@@ -73,7 +73,13 @@ func TestKDF(t *testing.T) {
 			t2:    "a7c47264f76e086d918de1f49977c300fba44f8f4bd3df1f92dd770bb18f3196",
 		},
 		{
-			key:   "905804385040348509438509843095844540398492344",
+			// 44 hex characters, not the 45 this row carried. An odd-length
+			// string makes hex.DecodeString return ErrLength plus a PARTIAL
+			// decode, and the error was discarded, so the vector was silently
+			// testing these 22 bytes all along. The digests below are
+			// unchanged because this is the key that produced them -- which
+			// is also why the recipe above could not reproduce the row.
+			key:   "90580438504034850943850984309584454039849234",
 			input: "",
 			t0:    "cedf0605fba3be2d92b8a9c5a3d12e4364eb318db6ca7f95ada86e6c90f4c614",
 			t1:    "e9ce078d50d5b8a5eaa13463da723d6378b5fa82da11db27975856748ffaa267",
@@ -81,36 +87,68 @@ func TestKDF(t *testing.T) {
 		},
 	}
 
-	var t0, t1, t2 [wolfSSL.WC_SHA256_DIGEST_SIZE]byte
-
+	/* Every error is checked and the buffers are declared inside each
+	 * iteration.
+	 *
+	 * All three used to be discarded and one set of buffers was shared across
+	 * both loops, so a failing KDF left the previous iteration's digests in
+	 * place to be compared, and a malformed key was silently truncated rather
+	 * than reported -- which is how the third row came to pin a 22-byte key
+	 * nobody had written. This is the test standing between the tree and the
+	 * SHA-384 defect where the pseudorandom key was sized from the output
+	 * length, so it cannot afford to pass on stale bytes. */
 	for _, test := range tests {
-		key, _ := hex.DecodeString(test.key)
-		input, _ := hex.DecodeString(test.input)
-		KDF3(testHMAC(), t0[:], t1[:], t2[:], key, input)
-		t0s := hex.EncodeToString(t0[:])
-		t1s := hex.EncodeToString(t1[:])
-		t2s := hex.EncodeToString(t2[:])
-		assertEquals(t, t0s, test.t0)
-		assertEquals(t, t1s, test.t1)
-		assertEquals(t, t2s, test.t2)
+		key, err := hex.DecodeString(test.key)
+		if err != nil {
+			t.Fatalf("key %q: %v", test.key, err)
+		}
+		input, err := hex.DecodeString(test.input)
+		if err != nil {
+			t.Fatalf("input %q: %v", test.input, err)
+		}
+
+		var t0, t1, t2 [wolfSSL.WC_SHA256_DIGEST_SIZE]byte
+		if err := KDF3(testHMAC(), t0[:], t1[:], t2[:], key, input); err != nil {
+			t.Fatalf("KDF3 with key %q: %v", test.key, err)
+		}
+		assertEquals(t, hex.EncodeToString(t0[:]), test.t0)
+		assertEquals(t, hex.EncodeToString(t1[:]), test.t1)
+		assertEquals(t, hex.EncodeToString(t2[:]), test.t2)
 	}
 
 	for _, test := range tests {
-		key, _ := hex.DecodeString(test.key)
-		input, _ := hex.DecodeString(test.input)
-		KDF2(testHMAC(), t0[:], t1[:], key, input)
-		t0s := hex.EncodeToString(t0[:])
-		t1s := hex.EncodeToString(t1[:])
-		assertEquals(t, t0s, test.t0)
-		assertEquals(t, t1s, test.t1)
+		key, err := hex.DecodeString(test.key)
+		if err != nil {
+			t.Fatalf("key %q: %v", test.key, err)
+		}
+		input, err := hex.DecodeString(test.input)
+		if err != nil {
+			t.Fatalf("input %q: %v", test.input, err)
+		}
+
+		var t0, t1 [wolfSSL.WC_SHA256_DIGEST_SIZE]byte
+		if err := KDF2(testHMAC(), t0[:], t1[:], key, input); err != nil {
+			t.Fatalf("KDF2 with key %q: %v", test.key, err)
+		}
+		assertEquals(t, hex.EncodeToString(t0[:]), test.t0)
+		assertEquals(t, hex.EncodeToString(t1[:]), test.t1)
 	}
 
 	for _, test := range tests {
-		key, _ := hex.DecodeString(test.key)
-		input, _ := hex.DecodeString(test.input)
-		KDF1(testHMAC(), t0[:], key, input)
-		t0s := hex.EncodeToString(t0[:])
-		assertEquals(t, t0s, test.t0)
+		key, err := hex.DecodeString(test.key)
+		if err != nil {
+			t.Fatalf("key %q: %v", test.key, err)
+		}
+		input, err := hex.DecodeString(test.input)
+		if err != nil {
+			t.Fatalf("input %q: %v", test.input, err)
+		}
+
+		var t0 [wolfSSL.WC_SHA256_DIGEST_SIZE]byte
+		if err := KDF1(testHMAC(), t0[:], key, input); err != nil {
+			t.Fatalf("KDF1 with key %q: %v", test.key, err)
+		}
+		assertEquals(t, hex.EncodeToString(t0[:]), test.t0)
 	}
 }
 

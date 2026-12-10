@@ -8,7 +8,10 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 
+	"crypto/hmac"
+	"golang.org/x/crypto/blake2s"
 	"golang.zx2c4.com/wireguard/suite"
+	"hash"
 )
 
 // Known answers from oracles/stock-primitives-oracle.py in the
@@ -476,11 +479,32 @@ func TestBLAKE2sHMACStreams(t *testing.T) {
 		t.Fatalf("one write gave %x, oracle %x", got, want)
 	}
 
-	// Every split of the same message, including empty writes, must agree.
-	for _, at := range []int{0, 1, 31, 32, 63, 64, 65} {
-		m := []byte(katMessage)
+	/* Every split of a message LONG ENOUGH to cross the 64-byte block, against
+	 * an oracle that is not this backend.
+	 *
+	 * The splits used to be taken over katMessage, which is 41 bytes, so the
+	 * guard silently skipped 63, 64 and 65 -- the test printed four subtests
+	 * where seven were listed, and never split at or across the block
+	 * boundary, which is the one case that matters for a hand-built STREAMING
+	 * HMAC: the inner hash buffers until a full block. */
+	long := make([]byte, 200)
+	for i := range long {
+		long[i] = byte(i * 7)
+	}
+	oracle := hmac.New(func() hash.Hash {
+		h, err := blake2s.New256(nil)
+		if err != nil {
+			panic(err)
+		}
+		return h
+	}, key)
+	oracle.Write(long)
+	wantLong := oracle.Sum(nil)
+
+	for _, at := range []int{0, 1, 31, 32, 63, 64, 65, 127, 128, 129, 200} {
+		m := long
 		if at > len(m) {
-			continue
+			t.Fatalf("split %d is past the %d byte message, so the case would be skipped", at, len(m))
 		}
 		t.Run(fmt.Sprintf("split_at_%d", at), func(t *testing.T) {
 			h, err := NewBLAKE2sHMAC(key)
@@ -496,8 +520,8 @@ func TestBLAKE2sHMACStreams(t *testing.T) {
 			if _, err := h.Write(m[at:]); err != nil {
 				t.Fatalf("Write tail: %v", err)
 			}
-			if got := h.Sum(nil); !bytes.Equal(got, want) {
-				t.Fatalf("split at %d gave %x, oracle %x", at, got, want)
+			if got := h.Sum(nil); !bytes.Equal(got, wantLong) {
+				t.Fatalf("split at %d gave %x, x/crypto oracle %x", at, got, wantLong)
 			}
 		})
 	}

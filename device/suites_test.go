@@ -566,7 +566,13 @@ func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
 	}
 	nameLen := target - sizedLayout.InitiationSize() - 1
 	if nameLen < 2 || nameLen > wire.MaxNameSize {
-		t.Skipf("no name length in [2,%d] makes a %d byte layout frame %d bytes (would need %d)",
+		/* Fatal, not Skip. The precondition is arithmetic over this repo's own
+		 * layout constants, not missing infrastructure, so a change to a
+		 * message size must fail this test rather than silently retire the
+		 * only regression guard for the symmetric collision refusal -- which
+		 * a skip does, behind one line of -v output and a green run. */
+		t.Fatalf("no name length in [2,%d] makes a %d byte layout frame %d bytes (would need %d); "+
+			"a layout changed and this guard needs a new candidate length",
 			wire.MaxNameSize, sizedLayout.InitiationSize(), target, nameLen)
 	}
 	collidingName := ":" + strings.Repeat("x", nameLen-1)
@@ -639,7 +645,7 @@ func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
 			t.Fatalf("layout: %v", err)
 		}
 		if framedInitiationSize(shortLayout, ":short") == target {
-			t.Skip("the short name collides too, so it cannot serve as the control")
+			t.Fatal("the short name collides too, so the control is not a control; pick another")
 		}
 		for _, order := range [][2]*suite.Suite{{nameless, short}, {short, nameless}} {
 			d := randDevice(t)

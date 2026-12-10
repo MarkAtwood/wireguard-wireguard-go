@@ -12,17 +12,27 @@ import (
 
 // TestStockInteropBuildServesStockWithoutHelp is what the build tag is for.
 //
-// Every other stock test in this package registers the three primitives itself,
-// because the default build does not have them. This one registers NOTHING: if
-// the stock suite resolves here, it is because the binary carries X25519,
-// BLAKE2s and ChaCha20-Poly1305 from suitewolfstock, which is the only thing
-// that makes a shipped wolfGuard able to reach stock WireGuard at all.
+// It is the only test in the package whose stock cryptography is wolfCrypt's
+// rather than Go's standard library. suitewolfstock's own tests check those
+// primitives against external oracles; this one checks that the device is
+// wired to them.
 //
-// It is also the only test in the package whose stock cryptography is
-// wolfCrypt's rather than Go's standard library. suitewolfstock's own tests
-// check those primitives against external oracles; this one checks that the
-// device is wired to them.
+// IT USED TO CLAIM it registered nothing, so that resolving the stock suite
+// proved the binary carried suitewolfstock's primitives. That was false in a
+// package run: device/stocksuite_test.go sorts first, three of its tests call
+// registerStockPrimitivesForTest, and that replaces the same three public
+// names with suitestd's standard-library implementations in a package-level
+// dispatch table and never restores them. So by the time this ran, the names
+// resolved to Go's crypto and the test's stated subject was not being
+// exercised at all.
+//
+// Now it registers suitewolfstock itself, so ordering cannot defeat it, AND
+// asserts the resolved key exchange is wolfCrypt's concrete type. The second
+// is the part that actually pins the claim: registration order can change
+// again, a type assertion cannot be silently redirected.
 func TestStockInteropBuildServesStockWithoutHelp(t *testing.T) {
+	suitewolfstock.Register()
+
 	priv, _, err := suitewolfstock.X25519{}.GenerateKey()
 	if err != nil {
 		t.Fatalf("generating an X25519 key through wolfCrypt: %v", err)
@@ -36,8 +46,15 @@ func TestStockInteropBuildServesStockWithoutHelp(t *testing.T) {
 	device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
 	t.Cleanup(device.Close)
 
-	if _, err := device.AcceptSuite([]byte(StockHandshakeName)); err != nil {
+	stock, err := device.AcceptSuite([]byte(StockHandshakeName))
+	if err != nil {
 		t.Fatalf("a stockinterop build could not accept the stock suite: %v", err)
+	}
+	/* The claim this test exists to make: the primitives behind the stock
+	 * suite are wolfCrypt's, not the standard library's. */
+	if _, ok := stock.KEX.(suitewolfstock.X25519); !ok {
+		t.Fatalf("the stock suite's key exchange is %T, not suitewolfstock's; "+
+			"this test is exercising Go's crypto rather than wolfCrypt's", stock.KEX)
 	}
 	if err := device.SetLocalSuite(StockHandshakeName); err != nil {
 		t.Fatalf("SetLocalSuite(stock): %v", err)

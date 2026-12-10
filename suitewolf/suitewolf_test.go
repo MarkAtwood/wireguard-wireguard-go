@@ -717,7 +717,13 @@ func TestHMACClose(t *testing.T) {
 }
 
 // TestHMACStillCorrectAfterClose guards against the release path corrupting the
-// normal one: the MAC a live context produces must be unchanged.
+// normal one.
+//
+// The oracle is crypto/hmac over crypto/sha256, NOT a second instance of this
+// backend. Comparing two of these to each other proved only determinism while
+// the name claimed correctness, which is the self-oracle this project's
+// standards forbid outright: a test whose oracle is the implementation cannot
+// detect the implementation being wrong.
 func TestHMACStillCorrectAfterClose(t *testing.T) {
 	newMAC := newHMAC(wolfSSL.WC_SHA256, sha256Size)
 	key := []byte("a key long enough to be a key")
@@ -732,16 +738,25 @@ func TestHMACStillCorrectAfterClose(t *testing.T) {
 	}
 	first := h1.Sum(nil)
 
+	oracle := hmac.New(sha256.New, key)
+	oracle.Write([]byte("message"))
+	if want := oracle.Sum(nil); !bytes.Equal(first, want) {
+		t.Fatalf("wolfCrypt gave %x, crypto/hmac gave %x", first, want)
+	}
+
+	// And again on a context that has already been closed and re-keyed, which
+	// is the path this test exists for.
 	h2, err := newMAC(key)
 	if err != nil {
 		t.Fatalf("newHMAC: %v", err)
 	}
 	defer h2.(*hmacHash).Close()
+	h2.Reset()
 	if _, err := h2.Write([]byte("message")); err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("Write after Reset: %v", err)
 	}
-	if second := h2.Sum(nil); !bytes.Equal(first, second) {
-		t.Fatalf("same key and message gave %x then %x", first, second)
+	if second := h2.Sum(nil); !bytes.Equal(second, first) {
+		t.Fatalf("after Reset wolfCrypt gave %x, want %x", second, first)
 	}
 }
 
