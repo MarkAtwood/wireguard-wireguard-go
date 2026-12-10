@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fmt"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/ratelimiter"
 	"golang.zx2c4.com/wireguard/rwcancel"
@@ -319,7 +320,7 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 	 * PEER's key exchange, and X25519 accepts the same 32-byte scalar P-256
 	 * does, so the secret stays valid and the initiation goes out. */
 	device.suites.RLock()
-	dropping := make(map[string]acceptedSuite)
+	dropping := make(map[string]suiteEntry)
 	for name, c := range device.suites.accepted {
 		if err := device.staticIdentityUsableWith(c.suite.KEX); err != nil {
 			dropping[name] = c
@@ -679,4 +680,70 @@ func (device *Device) BindClose() error {
 	err := closeBindLocked(device)
 	device.net.Unlock()
 	return err
+}
+
+/* ---------- static identity and the suites it can serve ---------- */
+/*
+ * Here rather than in suites.go. These are about this device's static key
+ * pair, not about the accept set; they took a suite.KEX parameter, which was
+ * the only reason they sat with the suite code. staticStatic in particular is
+ * the long-term shared secret, which a reader looks for near the identity.
+ */
+
+// staticIdentityUsableWith reports whether this device's static key pair
+// belongs to a key exchange.
+//
+// It derives the public key from the device's private key under that key
+// exchange and compares it against the device's own. Comparing key lengths
+// would not be enough: this proves the scalar is a usable private key for that
+// curve and that it is the one this device's identity names.
+//
+// A device with no static key yet is accepted. Peers and suites may be
+// configured before the private key is, and the handshake refuses to run on an
+// empty static-static secret, so nothing slips through by allowing it here.
+//
+// Must be called with staticIdentity held, at least for reading.
+func (device *Device) staticIdentityUsableWith(kex suite.KEX) error {
+	if kex == nil {
+		return errNoSuite
+	}
+	if device.staticIdentity.privateKey.IsZero() {
+		return nil
+	}
+
+	pub, err := device.staticIdentity.privateKey.publicKey(kex)
+	if err != nil {
+		return fmt.Errorf("this device's static key is unusable with that key exchange: %w: %w",
+			err, errStaticIdentityKEX)
+	}
+	if !pub.Equals(device.staticIdentity.publicKey) {
+		return fmt.Errorf("it derives %d bytes of public key where this device's identity is %d: %w",
+			pub.Len(), device.staticIdentity.publicKey.Len(), errStaticIdentityKEX)
+	}
+	return nil
+}
+
+// staticStatic computes the long-term shared secret between this device's
+// static private key and a peer's static public key, under a key exchange.
+//
+// The key exchange is the peer's suite's, not the device's. Every other key
+// operation in the handshake comes from the suite in force, and this secret is
+// an input to the handshake transcript, so taking it from the device's own
+// suite would mix curves as soon as a peer were moved to a suite naming a
+// different one.
+//
+// An empty result is not an error: a device may be given peers before it is
+// given a private key, and a peer may exist before its static key is known.
+// The handshake refuses to run on an empty secret, which is where that is
+// caught.
+//
+// Must be called with staticIdentity held, at least for reading.
+func (device *Device) staticStatic(kex suite.KEX, remoteStatic NoisePublicKey) ([]byte, error) {
+	if kex == nil {
+		return nil, errNoSuite
+	}
+	if device.staticIdentity.privateKey.IsZero() || remoteStatic.IsZero() {
+		return nil, nil
+	}
+	return device.staticIdentity.privateKey.sharedSecret(kex, remoteStatic)
 }

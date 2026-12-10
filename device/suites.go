@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"sort"
 	"sync"
 
@@ -91,7 +90,7 @@ type deviceSuites struct {
 	// recompute it per handshake.
 	localLayout wire.Layout
 	// accepted holds every accepted suite by handshake name.
-	accepted map[string]acceptedSuite
+	accepted map[string]suiteEntry
 	// initiationSizes counts, per length that arrives on the wire, how many
 	// accepted suites arrive with it. The receive path knows a packet's length
 	// before it knows which peer sent it, so it cannot ask a peer for its
@@ -111,8 +110,13 @@ type deviceSuites struct {
 	identifier []byte
 }
 
-// acceptedSuite is a suite this device accepts, with its layout computed once.
-type acceptedSuite struct {
+// suiteEntry is a suite this device accepts, with its layout computed once.
+//
+// Named suiteEntry rather than acceptedSuite because Device.acceptedSuite is a
+// method, and one grep returning both a type and an unrelated method is a
+// navigation cost: the type is what you want when reading accept(), the method
+// is what you want when reading the UAPI path.
+type suiteEntry struct {
 	suite  *suite.Suite
 	layout wire.Layout
 }
@@ -152,6 +156,8 @@ var errNamedLooksNameless = errors.New("this suite framed with its name would ha
 func carriesWireName(name string) bool {
 	return len(name) > 0 && name[0] == ':'
 }
+
+/* ---------- wire-length bookkeeping ---------- */
 
 // framedInitiationSize is the length an initiation of this suite has on the
 // wire, which for a named suite is longer than the message its layout
@@ -274,10 +280,12 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 	if old, ok := device.suites.accepted[name]; ok {
 		device.releaseSizes(old.layout, name)
 	}
-	device.suites.accepted[name] = acceptedSuite{suite: s, layout: layout}
+	device.suites.accepted[name] = suiteEntry{suite: s, layout: layout}
 	device.claimSizes(layout, name)
 	return layout, nil
 }
+
+/* ---------- configuration ---------- */
 
 // AcceptSuite registers a dynamic handshake name as acceptable, so a device
 // mid-migration can serve both the old suite and the new one.
@@ -656,7 +664,7 @@ func (device *Device) initSuites() error {
 	defer device.suites.Unlock()
 
 	device.suites.registry = suite.NewRegistry()
-	device.suites.accepted = make(map[string]acceptedSuite)
+	device.suites.accepted = make(map[string]suiteEntry)
 	device.suites.initiationSizes = make(map[int]int)
 	device.suites.responseSizes = make(map[int]int)
 	device.suites.identifier = []byte(LegacyIdentifier)
@@ -682,6 +690,8 @@ func (device *Device) localSuite() (*suite.Suite, wire.Layout) {
 	defer device.suites.RUnlock()
 	return device.suites.local, device.suites.localLayout
 }
+
+/* ---------- pre-authentication length gates ---------- */
 
 // acceptsInitiationSize reports whether any accepted suite produces an
 // initiation that arrives with this length, the name tail included.
@@ -833,64 +843,6 @@ func (peer *Peer) identifierFor() []byte {
 	return peer.identifier
 }
 
-// staticIdentityUsableWith reports whether this device's static key pair
-// belongs to a key exchange.
-//
-// It derives the public key from the device's private key under that key
-// exchange and compares it against the device's own. Comparing key lengths
-// would not be enough: this proves the scalar is a usable private key for that
-// curve and that it is the one this device's identity names.
-//
-// A device with no static key yet is accepted. Peers and suites may be
-// configured before the private key is, and the handshake refuses to run on an
-// empty static-static secret, so nothing slips through by allowing it here.
-//
-// Must be called with staticIdentity held, at least for reading.
-func (device *Device) staticIdentityUsableWith(kex suite.KEX) error {
-	if kex == nil {
-		return errNoSuite
-	}
-	if device.staticIdentity.privateKey.IsZero() {
-		return nil
-	}
-
-	pub, err := device.staticIdentity.privateKey.publicKey(kex)
-	if err != nil {
-		return fmt.Errorf("this device's static key is unusable with that key exchange: %w: %w",
-			err, errStaticIdentityKEX)
-	}
-	if !pub.Equals(device.staticIdentity.publicKey) {
-		return fmt.Errorf("it derives %d bytes of public key where this device's identity is %d: %w",
-			pub.Len(), device.staticIdentity.publicKey.Len(), errStaticIdentityKEX)
-	}
-	return nil
-}
-
-// staticStatic computes the long-term shared secret between this device's
-// static private key and a peer's static public key, under a key exchange.
-//
-// The key exchange is the peer's suite's, not the device's. Every other key
-// operation in the handshake comes from the suite in force, and this secret is
-// an input to the handshake transcript, so taking it from the device's own
-// suite would mix curves as soon as a peer were moved to a suite naming a
-// different one.
-//
-// An empty result is not an error: a device may be given peers before it is
-// given a private key, and a peer may exist before its static key is known.
-// The handshake refuses to run on an empty secret, which is where that is
-// caught.
-//
-// Must be called with staticIdentity held, at least for reading.
-func (device *Device) staticStatic(kex suite.KEX, remoteStatic NoisePublicKey) ([]byte, error) {
-	if kex == nil {
-		return nil, errNoSuite
-	}
-	if device.staticIdentity.privateKey.IsZero() || remoteStatic.IsZero() {
-		return nil, nil
-	}
-	return device.staticIdentity.privateKey.sharedSecret(kex, remoteStatic)
-}
-
 // SetSuite pins the suite a peer initiates with, which is how an orchestrator
 // sequences a migration: it moves peers onto the new suite one at a time, while
 // the device continues to accept both.
@@ -953,6 +905,8 @@ func (peer *Peer) SetSuite(s *suite.Suite) error {
 	}
 	return nil
 }
+
+/* ---------- resolving an inbound packet ---------- */
 
 // suiteForInitiation resolves an inbound initiation to the accepted suite that
 // framed it, returning the suite, its layout and the message body with any
@@ -1036,120 +990,4 @@ func (device *Device) kex() suite.KEX {
 		return nil
 	}
 	return s.KEX
-}
-
-// setSuite records the suite a handshake runs under, and caches its message
-// layout beside it so the send path does not derive the layout per packet.
-//
-// The two are set together because they must not diverge: the layout says how
-// long the fields the suite's primitives produce are.
-func (h *Handshake) setSuite(s *suite.Suite) error {
-	if s == nil {
-		return errNoSuite
-	}
-	layout, err := wire.LayoutFor(s)
-	if err != nil {
-		return fmt.Errorf("deriving the layout for %q: %w", s.Name(), err)
-	}
-	h.suite = s
-	h.layout = layout
-	return nil
-}
-
-// beginTranscript sizes the transcript hash and chaining key from the
-// handshake's suite and seeds them with the initial state it is given.
-//
-// The state is passed in rather than read from the suite because an initiator
-// has to begin the transcript under the identifier the FAR END will compute
-// with, which is per-peer, while the suite carries the state derived from this
-// device's own identifier. Peer.initialState decides which, and returns the
-// suite's own whenever the peer shares this device's identifier, so the
-// deployed path is byte-identical.
-//
-// This cannot happen when the Handshake is created. A Handshake is part of a
-// Peer, which exists before any suite has been chosen for it, and these two
-// buffers are the suite's hash length. An initiator calls this; a responder
-// computes the same transcript into scratch before it knows which peer is
-// speaking, and installs the result instead.
-func (h *Handshake) beginTranscript(st initialstate.State) error {
-	if h.suite == nil {
-		return errNoSuite
-	}
-	h.chainKey = bytes.Clone(st.ChainKey)
-	h.hash = bytes.Clone(st.Hash)
-	if len(h.chainKey) == 0 || len(h.hash) != len(h.chainKey) {
-		return fmt.Errorf("suite %q has a %d byte chain key and a %d byte hash: %w",
-			h.suite.Name(), len(h.chainKey), len(h.hash), errKeySize)
-	}
-	return nil
-}
-
-// suiteInForce is the suite a handshake is running under and that suite's
-// layout.
-//
-// The send path needs both after the message has been built: the layout to
-// encode it, and the suite to compute its MACs. They are read together under
-// one lock so the packet cannot be encoded under one suite's layout and
-// MAC'd under another's.
-func (h *Handshake) suiteInForce() (*suite.Suite, wire.Layout) {
-	h.mutex.RLock()
-	defer h.mutex.RUnlock()
-	return h.suite, h.layout
-}
-
-// newHash and newHMAC are the suite's primitives for this handshake.
-//
-// They fall back to nothing: a handshake with no suite cannot hash, and
-// returning a hardcoded primitive would be worse than failing, because it would
-// derive keys that do not match the suite the peers agreed on.
-func (h *Handshake) newHash() func() hash.Hash {
-	if h.suite == nil {
-		return nil
-	}
-	return h.suite.NewHash
-}
-
-func (h *Handshake) newHMAC() hmacFunc {
-	if h.suite == nil {
-		return nil
-	}
-	return h.suite.NewHMAC
-}
-
-// aeadSeal encrypts with the suite's AEAD under the all-zero nonce the
-// handshake uses, returning ciphertext with the tag appended.
-//
-// The handshake's AEAD comes from the suite rather than a hardcoded wolfCrypt
-// call, so a suite naming ChaCha20-Poly1305 would encrypt with it.
-//
-// The nonce is zero because every handshake AEAD key is used exactly once,
-// which is the existing protocol's property and not something this changes. Its
-// LENGTH comes from the AEAD rather than from a constant: deployed wolfGuard
-// uses a 16-byte IV with AES-GCM, while ChaCha20-Poly1305 takes 12 and has no
-// 16-byte variant, so a fixed-size nonce cannot serve both.
-func aeadSeal(s *suite.Suite, key, plaintext, aad []byte) ([]byte, error) {
-	if s == nil {
-		return nil, errNoSuite
-	}
-	aead, err := s.NewAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("constructing the suite's aead: %w", err)
-	}
-	return aead.Seal(nil, make([]byte, aead.NonceSize()), plaintext, aad), nil
-}
-
-// aeadOpen authenticates and decrypts with the suite's AEAD.
-//
-// A failure is returned rather than logged: the caller drops the handshake, and
-// an authentication failure is indistinguishable from a mechanical one by
-// design, since neither should tell a peer anything.
-func aeadOpen(s *suite.Suite, key, ciphertext, aad []byte) ([]byte, error) {
-	if s == nil {
-		return nil, errNoSuite
-	}
-	aead, err := s.NewAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("constructing the suite's aead: %w", err)
-	}
-	return aead.Open(nil, make([]byte, aead.NonceSize()), ciphertext, aad)
 }

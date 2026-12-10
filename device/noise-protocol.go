@@ -17,6 +17,7 @@ import (
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 
+	"golang.zx2c4.com/wireguard/initialstate"
 	"golang.zx2c4.com/wireguard/tai64n"
 	"golang.zx2c4.com/wireguard/wire"
 )
@@ -1024,4 +1025,88 @@ func (peer *Peer) ReceivedWithKeypair(receivedKeypair *Keypair) bool {
 	keypairs.current = keypairs.next.Load()
 	keypairs.next.Store(nil)
 	return true
+}
+
+/* ---------- Handshake accessors ---------- */
+/*
+ * Here rather than in suites.go. This file declares Handshake and holds every
+ * other method on it; these five sat a thousand lines away in another file.
+ */
+
+// setSuite records the suite a handshake runs under, and caches its message
+// layout beside it so the send path does not derive the layout per packet.
+//
+// The two are set together because they must not diverge: the layout says how
+// long the fields the suite's primitives produce are.
+func (h *Handshake) setSuite(s *suite.Suite) error {
+	if s == nil {
+		return errNoSuite
+	}
+	layout, err := wire.LayoutFor(s)
+	if err != nil {
+		return fmt.Errorf("deriving the layout for %q: %w", s.Name(), err)
+	}
+	h.suite = s
+	h.layout = layout
+	return nil
+}
+
+// beginTranscript sizes the transcript hash and chaining key from the
+// handshake's suite and seeds them with the initial state it is given.
+//
+// The state is passed in rather than read from the suite because an initiator
+// has to begin the transcript under the identifier the FAR END will compute
+// with, which is per-peer, while the suite carries the state derived from this
+// device's own identifier. Peer.initialState decides which, and returns the
+// suite's own whenever the peer shares this device's identifier, so the
+// deployed path is byte-identical.
+//
+// This cannot happen when the Handshake is created. A Handshake is part of a
+// Peer, which exists before any suite has been chosen for it, and these two
+// buffers are the suite's hash length. An initiator calls this; a responder
+// computes the same transcript into scratch before it knows which peer is
+// speaking, and installs the result instead.
+func (h *Handshake) beginTranscript(st initialstate.State) error {
+	if h.suite == nil {
+		return errNoSuite
+	}
+	h.chainKey = bytes.Clone(st.ChainKey)
+	h.hash = bytes.Clone(st.Hash)
+	if len(h.chainKey) == 0 || len(h.hash) != len(h.chainKey) {
+		return fmt.Errorf("suite %q has a %d byte chain key and a %d byte hash: %w",
+			h.suite.Name(), len(h.chainKey), len(h.hash), errKeySize)
+	}
+	return nil
+}
+
+// suiteInForce is the suite a handshake is running under and that suite's
+// layout.
+//
+// The send path needs both after the message has been built: the layout to
+// encode it, and the suite to compute its MACs. They are read together under
+// one lock so the packet cannot be encoded under one suite's layout and
+// MAC'd under another's.
+func (h *Handshake) suiteInForce() (*suite.Suite, wire.Layout) {
+	h.mutex.RLock()
+	defer h.mutex.RUnlock()
+	return h.suite, h.layout
+}
+
+// newHash and newHMAC are the suite's primitives for this handshake.
+//
+// They fall back to nothing: a handshake with no suite cannot hash, and
+// returning a hardcoded primitive would be worse than failing, because it would
+// derive keys that do not match the suite the peers agreed on.
+func (h *Handshake) newHash() func() hash.Hash {
+	if h.suite == nil {
+		return nil
+	}
+	return h.suite.NewHash
+}
+
+func (h *Handshake) newHMAC() hmacFunc {
+	if h.suite == nil {
+		return nil
+	}
+	return h.suite.NewHMAC
 }
