@@ -832,3 +832,98 @@ var (
 		0x85, 0xfb, 0xf0, 0xb8, 0xc6, 0xd0, 0xc9, 0xff,
 	}
 )
+
+// TestCookieCheckerDRBGIsReusedNotReinstantiated covers the DRBG the cookie
+// path now keeps for the life of the checker.
+//
+// Both random values the cookie mechanism needs are produced on the under-load
+// path, which is the one moment the anti-DoS machinery has to be cheap, and
+// wc_InitRng runs a seed, a DRBG instantiate and the health-test KATs every
+// time it is called (WOLFGUARD-AGILITY-ru33.27).
+func TestCookieCheckerDRBGIsReusedNotReinstantiated(t *testing.T) {
+	var checker CookieChecker
+	t.Cleanup(checker.Close)
+
+	first := make([]byte, 32)
+	if err := checker.randomBytes(first); err != nil {
+		t.Fatalf("randomBytes: %v", err)
+	}
+	if isZero(first) {
+		t.Fatal("randomBytes returned zeros, so the generator produced nothing")
+	}
+	// Instantiated once and kept.
+	checker.rngMu.Lock()
+	reused := checker.rng
+	checker.rngMu.Unlock()
+	if reused == nil {
+		t.Fatal("the drbg was not retained after a successful generate")
+	}
+
+	second := make([]byte, 32)
+	if err := checker.randomBytes(second); err != nil {
+		t.Fatalf("randomBytes: %v", err)
+	}
+	if bytes.Equal(first, second) {
+		t.Error("two generates returned identical bytes")
+	}
+	checker.rngMu.Lock()
+	same := checker.rng == reused
+	checker.rngMu.Unlock()
+	if !same {
+		t.Error("the second generate re-instantiated the drbg instead of reusing it")
+	}
+
+	// Close releases it, and a later generate instantiates a fresh one rather
+	// than handing wolfCrypt a freed context.
+	checker.Close()
+	checker.rngMu.Lock()
+	cleared := checker.rng == nil
+	checker.rngMu.Unlock()
+	if !cleared {
+		t.Fatal("Close left the drbg in place")
+	}
+	third := make([]byte, 32)
+	if err := checker.randomBytes(third); err != nil {
+		t.Fatalf("randomBytes after Close: %v", err)
+	}
+	if isZero(third) {
+		t.Error("randomBytes after Close returned zeros")
+	}
+	// Close twice is safe, since Device.Close is not the only caller shape.
+	checker.Close()
+	checker.Close()
+}
+
+// BenchmarkCookieReply is the guard for the cost of the under-load path.
+//
+// It is the whole of CreateReply -- cookie derivation, the mac over the source
+// address, the AEAD seal and the nonce -- rather than the RNG in isolation, so
+// a future change that reintroduces a per-call wc_InitRng shows up here.
+func BenchmarkCookieReply(b *testing.B) {
+	s := testLegacySuite(b)
+
+	sk, err := newPrivateKey(testKEX())
+	if err != nil {
+		b.Fatal(err)
+	}
+	var checker CookieChecker
+	checker.Init(sk.publicKeyOrFatal(b))
+	b.Cleanup(checker.Close)
+
+	msg := make([]byte, 2*s.MACSize+MinTransportOverhead)
+	src := []byte{192, 168, 13, 37, 10, 10}
+
+	// Outside the loop, so the measurement is a steady-state reply and not
+	// dominated by the one secret rotation.
+	if _, err := checker.CreateReply(s, msg, 1, src); err != nil {
+		b.Fatalf("CreateReply: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := checker.CreateReply(s, msg, uint32(i), src); err != nil {
+			b.Fatalf("CreateReply: %v", err)
+		}
+	}
+}

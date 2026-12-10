@@ -572,6 +572,8 @@ func (device *Device) Close() {
 	device.state.stopping.Wait()
 
 	device.rate.limiter.Close()
+	// Releases the one DRBG the cookie path instantiates per device.
+	device.cookieChecker.Close()
 
 	device.log.Verbosef("Device closed")
 	close(device.closed)

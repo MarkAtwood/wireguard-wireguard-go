@@ -208,6 +208,84 @@ type CookieChecker struct {
 		secret    [cookieSecretSize]byte
 		secretSet time.Time
 	}
+	/* One DRBG for the life of this checker, rather than one per call.
+	 *
+	 * Both random values the cookie mechanism needs are generated on the
+	 * under-load path: the reply nonce for every reply, and the mac2 secret
+	 * when it rotates. wc_InitRng runs wc_GenerateSeed, Hash_DRBG_Instantiate
+	 * and the health-test KATs on every call, which measured 7.4 to 8.7
+	 * microseconds against 0.9 to 1.1 for generating from a live one -- paid
+	 * on the one path that only runs when the device is already resource
+	 * stressed, and reachable by any off-path sender who knows this device's
+	 * public static key, since mac1 is keyed on it
+	 * (WOLFGUARD-AGILITY-ru33.27).
+	 *
+	 * Its own mutex, not the RWMutex above: WC_RNG is not safe for
+	 * concurrent use and CreateReply generates the nonce while holding only
+	 * a read lock, which permits concurrent readers. rngMu is the innermost
+	 * lock in this file -- nothing taken while it is held reaches back for
+	 * the checker's own lock.
+	 *
+	 * A POINTER to its own allocation, not an inline field. wc_RNG_GenerateBlock
+	 * takes the context by pointer, and a pointer to a field of this struct is
+	 * an interior pointer into the Device object, whose pointer map is full of
+	 * Go pointers -- which cgo refuses with "argument of cgo function has Go
+	 * pointer to unpinned Go pointer". Observed as a panic recovered by
+	 * CreateReply and reported as a seal failure. new() gives the C struct an
+	 * allocation of its own, holding no Go pointers. */
+	rngMu sync.Mutex
+	rng   *wolfSSL.WC_RNG
+}
+
+// randomBytes fills out from this checker's DRBG, instantiating it on first
+// use.
+//
+// Lazy rather than in Init because Init runs on every key and suite change and
+// the DRBG does not depend on either, so re-instantiating there would pay the
+// cost again for nothing and need the old context freed first.
+//
+// Wc_InitRng's return is checked. It was discarded at all three of this
+// build's RNG sites, and an uninstantiated context handed to
+// Wc_RNG_GenerateBlock is exactly the case where a plausible-looking buffer is
+// not random.
+func (st *CookieChecker) randomBytes(out []byte) error {
+	st.rngMu.Lock()
+	defer st.rngMu.Unlock()
+
+	if st.rng == nil {
+		rng := new(wolfSSL.WC_RNG)
+		if ret := wolfSSL.Wc_InitRng(rng); ret < 0 {
+			return fmt.Errorf("instantiating the cookie drbg: %w", wcRNGErr(ret))
+		}
+		st.rng = rng
+	}
+	if ret := wolfSSL.Wc_RNG_GenerateBlock(st.rng, out, len(out)); ret < 0 {
+		return fmt.Errorf("generating %d random bytes: %w", len(out), wcRNGErr(ret))
+	}
+	return nil
+}
+
+// Close releases the checker's DRBG. A Device holds exactly one checker, so
+// this runs once per device rather than per packet.
+func (st *CookieChecker) Close() {
+	st.rngMu.Lock()
+	defer st.rngMu.Unlock()
+	if st.rng != nil {
+		wolfSSL.Wc_FreeRng(st.rng)
+		st.rng = nil
+	}
+}
+
+// errRNG marks a failure of the random number generator, which is this
+// build's defect or a broken entropy source rather than anything a packet
+// caused.
+var errRNG = errors.New("the random number generator failed")
+
+// wcRNGErr carries wolfCrypt's own code, which is what distinguishes a missing
+// entropy source from a failed health test. errors.New("RNG failed") threw
+// that away at all three sites.
+func wcRNGErr(ret int) error {
+	return fmt.Errorf("wolfcrypt returned %d: %w", ret, errRNG)
 }
 
 type CookieGenerator struct {
@@ -380,13 +458,9 @@ func (st *CookieChecker) CreateReply(
 	if time.Since(st.mac2.secretSet) > CookieRefreshTime {
 		st.RUnlock()
 		st.Lock()
-		var rng wolfSSL.WC_RNG
-		wolfSSL.Wc_InitRng(&rng)
-		ret := wolfSSL.Wc_RNG_GenerateBlock(&rng, st.mac2.secret[:], len(st.mac2.secret[:]))
-		wolfSSL.Wc_FreeRng(&rng)
-		if ret < 0 {
+		if err := st.randomBytes(st.mac2.secret[:]); err != nil {
 			st.Unlock()
-			return nil, errors.New("RNG failed")
+			return nil, err
 		}
 		st.mac2.secretSet = time.Now()
 		st.Unlock()
@@ -421,12 +495,8 @@ func (st *CookieChecker) CreateReply(
 	/* A fresh random nonce per reply. The key is derived from the responder's
 	 * static public key, so it is the same for every reply this device ever
 	 * sends, and the nonce is the only thing keeping those invocations apart. */
-	var rng wolfSSL.WC_RNG
-	wolfSSL.Wc_InitRng(&rng)
-	ret := wolfSSL.Wc_RNG_GenerateBlock(&rng, reply.Nonce, len(reply.Nonce))
-	wolfSSL.Wc_FreeRng(&rng)
-	if ret < 0 {
-		return nil, errors.New("RNG failed")
+	if err := st.randomBytes(reply.Nonce); err != nil {
+		return nil, err
 	}
 
 	/* The additional data is the mac1 the responder saw, which binds the reply
