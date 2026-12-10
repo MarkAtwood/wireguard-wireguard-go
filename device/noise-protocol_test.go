@@ -234,3 +234,84 @@ func TestConsumeInitiationNamesItsRefusalsAndReleasesTheLock(t *testing.T) {
 		peerOfResponder.handshake.mutex.Unlock()
 	})
 }
+
+// TestAEADConstructionFailureIsADefectNotARejection covers the two aeadOpen
+// call sites in consumeMessageInitiation.
+//
+// aeadOpen fails two ways through one return: NewAEAD could not build the
+// cipher, which is this build's defect and the case a libwolfssl without the
+// algorithm produces, or aead.Open could not authenticate, which is the
+// packet's. Both were filed under errRejected, so a device unable to serve its
+// own suite dropped every initiation from every peer while reporting it only
+// below the default log level -- the exact outcome jd8h.16's classification
+// was added to prevent.
+func TestAEADConstructionFailureIsADefectNotARejection(t *testing.T) {
+	probe := randDevice(t)
+	base, ok := probe.acceptedSuite(LegacyHandshakeName)
+	if !ok {
+		t.Fatal("a fresh device does not accept the deployed suite")
+	}
+	probe.Close()
+
+	errNoAlgorithm := errors.New("NOT_COMPILED_IN")
+
+	// A real P-256 point, so execution reaches the AEAD rather than dying at
+	// the key exchange on a zeroed ephemeral.
+	ephSK, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating an ephemeral: %v", err)
+	}
+	ephemeral := ephSK.publicKeyOrFatal(t).Bytes()
+
+	t.Run("a construction failure is not classed as a rejection", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+
+		// A real suite whose AEAD cannot be built, which is what a
+		// libwolfssl missing the algorithm looks like from here.
+		crafted := *base
+		crafted.NewAEAD = func(key []byte) (cipher.AEAD, error) { return nil, errNoAlgorithm }
+
+		_, err := device.consumeMessageInitiation(&crafted, &MessageInitiation{
+			Type:      MessageInitiationType,
+			Ephemeral: ephemeral,
+			Static:    make([]byte, 81),
+			Timestamp: make([]byte, 28),
+		})
+		if err == nil {
+			t.Fatal("an initiation was accepted with an unbuildable AEAD")
+		}
+		if !errors.Is(err, errAEADConstruction) {
+			t.Fatalf("error %v does not wrap errAEADConstruction", err)
+		}
+		if errors.Is(err, errRejected) {
+			t.Error("a build defect is classed as a packet rejection, so it logs below the default level")
+		}
+		if !errors.Is(err, errNoAlgorithm) {
+			t.Error("the underlying wolfCrypt reason was lost")
+		}
+	})
+
+	t.Run("an authentication failure is still a rejection", func(t *testing.T) {
+		// The classification must still send a forged packet to the quiet
+		// path, or the fix above would hand an unauthenticated sender a log.
+		device := randDevice(t)
+		defer device.Close()
+
+		_, err := device.consumeMessageInitiation(base, &MessageInitiation{
+			Type:      MessageInitiationType,
+			Ephemeral: ephemeral,
+			Static:    make([]byte, 81),
+			Timestamp: make([]byte, 28),
+		})
+		if err == nil {
+			t.Fatal("a garbage initiation was accepted")
+		}
+		if !errors.Is(err, errRejected) {
+			t.Fatalf("error %v is not classed as a rejection", err)
+		}
+		if errors.Is(err, errAEADConstruction) {
+			t.Error("an authentication failure is reported as a construction failure")
+		}
+	})
+}

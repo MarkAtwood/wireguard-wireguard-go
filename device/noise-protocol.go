@@ -490,6 +490,14 @@ func (device *Device) consumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	 * encrypted, so it is whatever the AEAD returns rather than a constant. */
 	peerPKBuf, err := aeadOpen(s, key, msg.Static, hash)
 	if err != nil {
+		/* Two failures arrive here and only one is the packet's. An AEAD that
+		 * could not be CONSTRUCTED is this build's defect -- a libwolfssl
+		 * without the algorithm -- and must not be filed under errRejected,
+		 * or a device that cannot serve its own suite drops every initiation
+		 * from every peer while saying so only below the default log level. */
+		if errors.Is(err, errAEADConstruction) {
+			return nil, err
+		}
 		/* The first authentication in the handshake: a forged or
 		 * mis-addressed packet ends here, and tells the sender nothing. */
 		return nil, fmt.Errorf("the encrypted static key does not authenticate: %w: %w", err, errRejected)
@@ -545,6 +553,10 @@ func (device *Device) consumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 		}
 		plainTimestamp, err := aeadOpen(s, key, msg.Timestamp, hash)
 		if err != nil {
+			/* As above: a construction failure is ours, not the sender's. */
+			if errors.Is(err, errAEADConstruction) {
+				return false, false, err
+			}
 			return false, false, fmt.Errorf("the encrypted timestamp does not authenticate: %w: %w", err, errRejected)
 		}
 		if len(plainTimestamp) != len(timestamp) {
