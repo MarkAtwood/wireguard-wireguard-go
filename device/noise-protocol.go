@@ -146,7 +146,14 @@ const (
 // (WOLFGUARD-AGILITY-ru33.11).
 //
 // One trial per session, at the rate handshakes complete rather than packets.
-func trialSeal(name []byte, a cipher.AEAD) (err error) {
+//
+// plaintextLens are the payload lengths to trial, and the caller passes every
+// one its path can produce. go-wolfssl routes an EMPTY payload through the
+// incremental ChaCha API and a non-empty one through the one-shot
+// Wc_ChaCha20Poly1305_Encrypt, which refuses a NULL data pointer even at zero
+// length -- two different wolfCrypt entry points, either of which can be
+// absent or broken on its own (WOLFGUARD-AGILITY-ru33.22).
+func trialSeal(name []byte, a cipher.AEAD, plaintextLens ...int) (err error) {
 	/* errAEADConstruction, not errKeySize. All three Seal-panic recover sites
 	 * exist for ONE condition -- cipher.AEAD has no error return, so a backend
 	 * that cannot encrypt can only panic -- and they used to wrap it in three
@@ -163,19 +170,26 @@ func trialSeal(name []byte, a cipher.AEAD) (err error) {
 			err = fmt.Errorf("suite %q cannot encrypt: %v: %w", name, r, errAEADConstruction)
 		}
 	}()
-	/* A NON-EMPTY plaintext, which matters twice.
+	/* Each length the caller named.
 	 *
-	 * An empty one is not a universally valid input: wolfCrypt's
+	 * mxp3.19 changed this from a nil plaintext to one 16-byte block, because
+	 * an empty one is not a universally valid input: wolfCrypt's
 	 * XChaCha20-Poly1305 one-shot refuses a zero-length payload, so trialling
-	 * the cookie AEAD with nil refused every stock suite at acceptance. Found
-	 * by running the stockinterop suite, not by reading.
+	 * the COOKIE AEAD with nil refused every stock suite at acceptance.
 	 *
-	 * It also picks the right code path. go-wolfssl routes an empty payload
-	 * through the incremental ChaCha API, so a nil trial would never touch
-	 * the one-shot Wc_ChaCha20Poly1305_Encrypt that every real data packet
-	 * uses -- the trial would pass while the function the data path needs
-	 * went untested. One block of data reaches the same call the transport
-	 * does. */
+	 * But that inverted the blind spot rather than closing it. Before, the
+	 * trial exercised the incremental branch and not the one-shot; after, the
+	 * one-shot and not the incremental -- and the uncovered branch was the one
+	 * the data path reaches, because every keepalive is an empty transport
+	 * packet. A build whose zero-length incremental path fails would pass
+	 * acceptance and pass this trial, and then panic in RoutineEncryption,
+	 * which has no recover, on the keepalive that follows every completed
+	 * handshake. go.mod's replace exists partly to avoid exactly that
+	 * library (WOLFGUARD-AGILITY-ru33.22).
+	 *
+	 * So the caller names its lengths instead: the transport AEAD trials both,
+	 * the cookie AEAD only non-empty, because xchachaPoly.Seal has no
+	 * empty-payload routing and a cookie reply never carries one. */
 	/* A nonce the transport counter cannot produce.
 	 *
 	 * This runs on the real session AEADs: BeginSymmetricSession trials both
@@ -197,7 +211,12 @@ func trialSeal(name []byte, a cipher.AEAD) (err error) {
 	for i := range nonce {
 		nonce[i] = 0xff
 	}
-	_ = a.Seal(nil, nonce, make([]byte, 16), nil)
+	if len(plaintextLens) == 0 {
+		return fmt.Errorf("suite %q was trialled with no payload length: %w", name, errKeySize)
+	}
+	for _, n := range plaintextLens {
+		_ = a.Seal(nil, nonce, make([]byte, n), nil)
+	}
 	return nil
 }
 
@@ -219,7 +238,9 @@ func checkTransportAEAD(name []byte, a cipher.AEAD) error {
 	 * be unable to encrypt, which is what a libwolfssl without the algorithm
 	 * does. Refusing the session here is what keeps that out of the data
 	 * path, where it would be a panic rather than a dropped packet. */
-	return trialSeal(name, a)
+	/* Both lengths. The transport path seals a padded data packet AND an
+	 * empty keepalive, and those reach different wolfCrypt entry points. */
+	return trialSeal(name, a, 0, MinTransportOverhead)
 }
 
 const (

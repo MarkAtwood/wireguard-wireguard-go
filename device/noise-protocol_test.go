@@ -421,12 +421,14 @@ func TestAnAEADThatCannotEncryptIsRefusedNotFatal(t *testing.T) {
 type recordingAEAD struct {
 	cipher.AEAD
 	nonces [][]byte
+	lens   []int
 }
 
 func (a *recordingAEAD) NonceSize() int { return MinTransportNonceSize }
 func (a *recordingAEAD) Overhead() int  { return MinTransportOverhead }
 func (a *recordingAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
 	a.nonces = append(a.nonces, append([]byte(nil), nonce...))
+	a.lens = append(a.lens, len(plaintext))
 	return append(dst, make([]byte, len(plaintext)+MinTransportOverhead)...)
 }
 
@@ -457,26 +459,35 @@ func TestTrialSealUsesANonceTheCounterCannotProduce(t *testing.T) {
 	if err := checkTransportAEAD([]byte("recording-suite"), rec); err != nil {
 		t.Fatalf("checkTransportAEAD: %v", err)
 	}
-	if len(rec.nonces) != 1 {
-		t.Fatalf("trialSeal sealed %d times, want 1", len(rec.nonces))
+	/* Two seals: the transport path trials an empty keepalive and a data
+	 * block, because go-wolfssl routes those through different wolfCrypt
+	 * entry points (WOLFGUARD-AGILITY-ru33.22). Both lengths must be
+	 * covered, and EVERY nonce used must be out of the counter's range. */
+	if len(rec.nonces) != 2 {
+		t.Fatalf("trialSeal sealed %d times, want 2 (an empty payload and a block)", len(rec.nonces))
 	}
-	trial := rec.nonces[0]
-	if len(trial) != rec.NonceSize() {
-		t.Fatalf("trial nonce is %d bytes, the aead's is %d", len(trial), rec.NonceSize())
+	if len(rec.lens) != 2 || rec.lens[0] != 0 || rec.lens[1] != MinTransportOverhead {
+		t.Errorf("trialled payload lengths %v, want [0 %d]", rec.lens, MinTransportOverhead)
 	}
 
 	// A nonce the data path can produce, built the way send.go builds it, for
 	// the counter value the first packet of a session carries.
 	reachable := make([]byte, rec.NonceSize())
 	binary.LittleEndian.PutUint64(reachable[TransportNonceCounterOffset:], 0)
-	if bytes.Equal(trial, reachable) {
-		t.Errorf("trial nonce %x is the nonce the first transport packet uses", trial)
-	}
 
-	// And it is outside the counter's entire range, not merely different from
-	// counter 0: the data path never writes below TransportNonceCounterOffset.
-	if isZero(trial[:TransportNonceCounterOffset]) {
-		t.Errorf("trial nonce %x has all-zero bytes below the counter offset, so some counter value reproduces it", trial)
+	for i, trial := range rec.nonces {
+		if len(trial) != rec.NonceSize() {
+			t.Fatalf("trial %d nonce is %d bytes, the aead's is %d", i, len(trial), rec.NonceSize())
+		}
+		if bytes.Equal(trial, reachable) {
+			t.Errorf("trial %d nonce %x is the nonce the first transport packet uses", i, trial)
+		}
+		// And outside the counter's entire range, not merely different from
+		// counter 0: the data path never writes below
+		// TransportNonceCounterOffset.
+		if isZero(trial[:TransportNonceCounterOffset]) {
+			t.Errorf("trial %d nonce %x has all-zero bytes below the counter offset, so some counter value reproduces it", i, trial)
+		}
 	}
 }
 
@@ -599,4 +610,61 @@ func TestResponseRefusalsAreClassified(t *testing.T) {
 			t.Errorf("an unknown receiver index is reported as %v", err)
 		}
 	})
+}
+
+// emptyHostileAEAD seals a non-empty payload and panics on an empty one.
+//
+// That is a real library's failure mode, not an invented one: go-wolfssl
+// routes an empty payload through the incremental ChaCha API and a non-empty
+// one through the one-shot Wc_ChaCha20Poly1305_Encrypt, which refuses a NULL
+// data pointer even at zero length. go.mod's replace exists partly to pin a
+// revision whose zero-length incremental path advances the AEAD state.
+type emptyHostileAEAD struct{ cipher.AEAD }
+
+func (emptyHostileAEAD) NonceSize() int { return MinTransportNonceSize }
+func (emptyHostileAEAD) Overhead() int  { return MinTransportOverhead }
+func (emptyHostileAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
+	if len(plaintext) == 0 {
+		panic("suitewolfstock: ChaCha20-Poly1305 seal failed: BAD_FUNC_ARG")
+	}
+	return append(dst, make([]byte, len(plaintext)+MinTransportOverhead)...)
+}
+
+// TestTheTransportTrialCoversTheEmptyPayload covers the branch the protocol
+// cannot avoid.
+//
+// Every keepalive is an empty transport packet, and SendKeepalive runs on
+// every completed handshake. The transport Seal is in RoutineEncryption, which
+// has no recover -- the only three in production code are in noise-helpers.go,
+// noise-protocol.go and cookie.go -- so a backend that cannot seal an empty
+// payload exits the process, driven by a remote peer completing a handshake.
+//
+// mxp3.19 moved the trial from a nil plaintext to one block, which inverted
+// the blind spot rather than closing it: the uncovered branch became the one
+// the data path reaches (WOLFGUARD-AGILITY-ru33.22). The session must be
+// refused at setup instead.
+func TestTheTransportTrialCoversTheEmptyPayload(t *testing.T) {
+	err := checkTransportAEAD([]byte("suite-that-cannot-seal-empty"), emptyHostileAEAD{})
+	if err == nil {
+		t.Fatal("a session was accepted with an AEAD that cannot seal a keepalive")
+	}
+	if !errors.Is(err, errAEADConstruction) {
+		t.Errorf("error %v does not wrap errAEADConstruction", err)
+	}
+
+	// And the converse: a backend that handles both is still accepted, or this
+	// guard would refuse every session rather than the broken ones.
+	probe := randDevice(t)
+	defer probe.Close()
+	s, ok := probe.acceptedSuite(LegacyHandshakeName)
+	if !ok {
+		t.Fatal("a fresh device does not accept the deployed suite")
+	}
+	aead, err := s.NewAEAD(make([]byte, s.AEADKeySize))
+	if err != nil {
+		t.Fatalf("building the deployed suite's aead: %v", err)
+	}
+	if err := checkTransportAEAD(s.Name(), aead); err != nil {
+		t.Errorf("the deployed suite's aead was refused: %v", err)
+	}
 }

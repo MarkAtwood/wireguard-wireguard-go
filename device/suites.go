@@ -296,7 +296,7 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 	 * sealed. */
 	if cookieAEAD, err := s.NewCookieAEAD(make([]byte, s.AEADKeySize)); err != nil {
 		return wire.Layout{}, fmt.Errorf("%q cannot construct its cookie aead: %w", name, err)
-	} else if err := trialSeal(s.Name(), cookieAEAD); err != nil {
+	} else if err := trialSeal(s.Name(), cookieAEAD, MinTransportOverhead); err != nil {
 		return wire.Layout{}, fmt.Errorf("%q: %w", name, err)
 	}
 
