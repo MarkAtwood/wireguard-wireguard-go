@@ -67,6 +67,17 @@ const (
 	tagLen       = 16
 	timestampLen = 12
 	macLen       = 32
+
+	// cookieNonceLen is the deployed COOKIE aead's nonce, which is not the
+	// handshake aead's: AES-256-GCM reports 16 here, and the two differ in
+	// stock WireGuard, which uses XChaCha20-Poly1305 at 24 for the reply and
+	// ChaCha20-Poly1305 at 12 for the handshake.
+	cookieNonceLen = 16
+	// cookiePlainLen is the sealed cookie's plaintext length, which
+	// wire.Layout takes from CookieSize(). It is the same number as macLen in
+	// the deployed build and is written separately because it is the cookie's
+	// own quantity, not the mac's.
+	cookiePlainLen = 32
 )
 
 // messageInitiation and messageResponse are the deployed layouts, field for
@@ -91,6 +102,22 @@ type messageResponse struct {
 	MAC1      [macLen]byte
 	MAC2      [macLen]byte
 }
+
+// messageCookieReply is the deployed cookie reply, field for field.
+//
+// Unlike the two handshake messages, device has no frozen size constant for
+// this one to be checked against: 72 was device's MessageCookieReplySize,
+// which every suite had to share until the reply was framed from the suite
+// instead. frozenCookieReplySize states it here, and wire_test.go asserts the
+// same 72 against the layout, so the two still have to agree.
+type messageCookieReply struct {
+	Type     uint32
+	Receiver uint32
+	Nonce    [cookieNonceLen]byte
+	Cookie   [cookiePlainLen + tagLen]byte
+}
+
+const frozenCookieReplySize = 72
 
 // goldenPath locates the golden file from this command's own source, not from
 // the current directory.
@@ -125,9 +152,10 @@ func goldenPath() (string, error) {
 // golden is the on-disk shape. Sizes are recorded beside the bytes so a
 // reviewer reading a diff sees a layout change without counting hex digits.
 type golden struct {
-	Note       string  `json:"note"`
-	Initiation message `json:"initiation"`
-	Response   message `json:"response"`
+	Note        string  `json:"note"`
+	Initiation  message `json:"initiation"`
+	Response    message `json:"response"`
+	CookieReply message `json:"cookie_reply"`
 }
 
 type message struct {
@@ -152,6 +180,12 @@ func capture() (golden, error) {
 	fill(init.Timestamp[:], 0xC0)
 	fill(init.MAC1[:], 0x10)
 	fill(init.MAC2[:], 0x20)
+
+	var reply messageCookieReply
+	reply.Type = device.MessageCookieReplyType
+	reply.Receiver = 0xddccbbaa
+	fill(reply.Nonce[:], 0x30)
+	fill(reply.Cookie[:], 0x60)
 
 	var resp messageResponse
 	resp.Type = device.MessageResponseType
@@ -178,6 +212,7 @@ func capture() (golden, error) {
 	}{
 		{init, &g.Initiation, device.FrozenInitiationSize},
 		{resp, &g.Response, device.FrozenResponseSize},
+		{reply, &g.CookieReply, frozenCookieReplySize},
 	} {
 		var buf bytes.Buffer
 		if err := binary.Write(&buf, binary.LittleEndian, m.v); err != nil {
@@ -225,8 +260,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "gengolden: writing %s: %v\n", path, err)
 			os.Exit(1)
 		}
-		fmt.Printf("gengolden: wrote %s (initiation %d, response %d bytes)\n",
-			path, got.Initiation.Size, got.Response.Size)
+		fmt.Printf("gengolden: wrote %s (initiation %d, response %d, cookie reply %d bytes)\n",
+			path, got.Initiation.Size, got.Response.Size, got.CookieReply.Size)
 		return
 	}
 
@@ -249,13 +284,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "gengolden: parsing %s: %v\n", path, err)
 		os.Exit(1)
 	}
-	if recorded.Initiation != got.Initiation || recorded.Response != got.Response {
+	if recorded.Initiation != got.Initiation || recorded.Response != got.Response ||
+		recorded.CookieReply != got.CookieReply {
 		fmt.Fprintf(os.Stderr,
 			"gengolden: %s does not match the frozen deployed layout.\n"+
 				"The wire format moved. Establish why before running -write: rewriting moves the oracle.\n",
 			path)
 		os.Exit(1)
 	}
-	fmt.Printf("gengolden: %s matches the frozen deployed layout (initiation %d, response %d bytes)\n",
-		path, got.Initiation.Size, got.Response.Size)
+	fmt.Printf("gengolden: %s matches the frozen deployed layout (initiation %d, response %d, cookie reply %d bytes)\n",
+		path, got.Initiation.Size, got.Response.Size, got.CookieReply.Size)
 }

@@ -52,8 +52,9 @@ type goldenMessage struct {
 }
 
 type goldenData struct {
-	Initiation goldenMessage `json:"initiation"`
-	Response   goldenMessage `json:"response"`
+	Initiation  goldenMessage `json:"initiation"`
+	Response    goldenMessage `json:"response"`
+	CookieReply goldenMessage `json:"cookie_reply"`
 }
 
 func loadGolden(t *testing.T) goldenData {
@@ -66,7 +67,7 @@ func loadGolden(t *testing.T) goldenData {
 	if err := json.Unmarshal(raw, &g); err != nil {
 		t.Fatalf("parsing %s: %v", goldenFile, err)
 	}
-	if g.Initiation.Hex == "" || g.Response.Hex == "" {
+	if g.Initiation.Hex == "" || g.Response.Hex == "" || g.CookieReply.Hex == "" {
 		t.Fatalf("%s is missing message bytes", goldenFile)
 	}
 	return g
@@ -116,6 +117,30 @@ func goldenResponseMessage() *Response {
 	}
 }
 
+// goldenCookieReplyMessage rebuilds the reply the golden bytes were made from.
+//
+// What the golden entry establishes: that this package's append codec and
+// gengolden's reflective marshal over separately declared fixed-size arrays
+// agree on the reply's field ORDER and field SIZES, and that the Python
+// assembly the bytes were checked against on the way in agrees too. A
+// transposition of nonce and cookie in both AppendCookieReply and
+// ParseCookieReply -- which the round-trip test cannot see, because the
+// information never leaves the pair -- changes these bytes.
+//
+// What it does NOT establish: that 72 bytes with a 16 byte nonce is what
+// deployed peers speak. That number is this repo's own: it was device's
+// MessageCookieReplySize. Only an interop capture against the kernel or the
+// Rust implementation would settle it, and this is not one.
+func goldenCookieReplyMessage() *CookieReply {
+	l := deployedLayout
+	return &CookieReply{
+		Type:     3,
+		Receiver: 0xddccbbaa,
+		Nonce:    pattern(l.CookieNonceSize, 0x30),
+		Cookie:   pattern(l.CookieSize()+l.AEADOverhead, 0x60),
+	}
+}
+
 func TestEncodingMatchesTheRunningImplementation(t *testing.T) {
 	t.Run("initiation", func(t *testing.T) {
 		got, err := deployedLayout.AppendInitiation(nil, goldenInitiationMessage())
@@ -139,6 +164,20 @@ func TestEncodingMatchesTheRunningImplementation(t *testing.T) {
 		want := unhex(t, loadGolden(t).Response.Hex)
 		if len(want) != 157 {
 			t.Fatalf("golden response is %d bytes, the implementation emits 157", len(want))
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("encoding diverges from the deployed wire format\n got %x\nwant %x", got, want)
+		}
+	})
+
+	t.Run("cookie reply", func(t *testing.T) {
+		got, err := deployedLayout.AppendCookieReply(nil, goldenCookieReplyMessage())
+		if err != nil {
+			t.Fatalf("AppendCookieReply: %v", err)
+		}
+		want := unhex(t, loadGolden(t).CookieReply.Hex)
+		if len(want) != 72 {
+			t.Fatalf("golden cookie reply is %d bytes, the implementation emits 72", len(want))
 		}
 		if !bytes.Equal(got, want) {
 			t.Errorf("encoding diverges from the deployed wire format\n got %x\nwant %x", got, want)
@@ -210,6 +249,30 @@ func TestParseRecoversTheGoldenMessage(t *testing.T) {
 			{"empty", m.Empty, want.Empty},
 			{"mac1", m.MAC1, want.MAC1},
 			{"mac2", m.MAC2, want.MAC2},
+		} {
+			if !bytes.Equal(f.got, f.want) {
+				t.Errorf("%s = %x, want %x", f.name, f.got, f.want)
+			}
+		}
+	})
+
+	t.Run("cookie reply", func(t *testing.T) {
+		m, err := deployedLayout.ParseCookieReply(unhex(t, loadGolden(t).CookieReply.Hex))
+		if err != nil {
+			t.Fatalf("ParseCookieReply: %v", err)
+		}
+		want := goldenCookieReplyMessage()
+		if m.Type != want.Type || m.Receiver != want.Receiver {
+			t.Errorf("header = %d/%#x, want %d/%#x", m.Type, m.Receiver, want.Type, want.Receiver)
+		}
+		// Both fields, against the golden rather than against what was just
+		// encoded: this is the direction a transposed parser moves.
+		for _, f := range []struct {
+			name      string
+			got, want []byte
+		}{
+			{"nonce", m.Nonce, want.Nonce},
+			{"cookie", m.Cookie, want.Cookie},
 		} {
 			if !bytes.Equal(f.got, f.want) {
 				t.Errorf("%s = %x, want %x", f.name, f.got, f.want)
