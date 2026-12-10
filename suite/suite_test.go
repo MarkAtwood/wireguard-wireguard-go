@@ -274,6 +274,17 @@ func TestAcceptRejectsEmptyIdentifier(t *testing.T) {
 // TestAEADKeyLengthGuardAppliesToEveryBackend checks that registration wraps
 // whatever constructor it is given, so no backend can be driven with a key
 // length its name does not describe.
+//
+// BOTH constructors are driven. RegisterAEAD wraps New and NewCookie alike,
+// but this test registered a constructor that accepts any key length for both
+// fields and then exercised only NewAEAD, and nothing else in the tree drove
+// NewCookieAEAD with a wrong-length key: the suitestd and suitewolfstock tests
+// that come close either use New or pass a correct key, and device/cookie_test
+// builds its constructors by hand, bypassing registration. So dropping the
+// wrapper from NewCookie left the whole suite green, and a backend could seal
+// cookie replies under a 16-byte key while its registered name said AES-256 --
+// the silent downgrade exactKey's own doc comment describes. jd8h.24 recorded
+// exactKey-at-registration as a GOOD decision; this is the test that holds it.
 func TestAEADKeyLengthGuardAppliesToEveryBackend(t *testing.T) {
 	clearTables()
 	t.Cleanup(clearTables)
@@ -296,13 +307,23 @@ func TestAEADKeyLengthGuardAppliesToEveryBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if _, err := s.NewAEAD(make([]byte, 32)); err != nil {
-		t.Errorf("the declared key length was rejected: %v", err)
-	}
-	for _, n := range []int{0, 16, 24, 33} {
-		if _, err := s.NewAEAD(make([]byte, n)); !errors.Is(err, ErrKeySize) {
-			t.Errorf("a %d byte key gave %v, want %v", n, err, ErrKeySize)
-		}
+	for _, c := range []struct {
+		name string
+		new  func(key []byte) (cipher.AEAD, error)
+	}{
+		{"NewAEAD", s.NewAEAD},
+		{"NewCookieAEAD", s.NewCookieAEAD},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := c.new(make([]byte, 32)); err != nil {
+				t.Errorf("the declared key length was rejected: %v", err)
+			}
+			for _, n := range []int{0, 16, 24, 33} {
+				if _, err := c.new(make([]byte, n)); !errors.Is(err, ErrKeySize) {
+					t.Errorf("a %d byte key gave %v, want %v", n, err, ErrKeySize)
+				}
+			}
+		})
 	}
 }
 
