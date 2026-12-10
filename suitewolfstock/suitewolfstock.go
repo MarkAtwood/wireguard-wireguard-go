@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 
@@ -83,6 +84,8 @@ var (
 	// library was built without the algorithm.
 	ErrWolfCrypt = errors.New("suitewolfstock: wolfcrypt call failed")
 	ErrKeySize   = errors.New("suitewolfstock: wrong key or nonce length")
+	// ErrClosed is returned by a context whose key has been released.
+	ErrClosed = errors.New("suitewolfstock: context is closed")
 )
 
 // wcErr wraps a wolfCrypt return code. The body is shared with suitewolf's
@@ -383,6 +386,7 @@ type blake2sHMAC struct {
 var (
 	_ hash.Hash     = (*blake2sHMAC)(nil)
 	_ suite.ErrHash = (*blake2sHMAC)(nil)
+	_ io.Closer     = (*blake2sHMAC)(nil)
 )
 
 // NewBLAKE2sHMAC is the HMAC the key derivation is built from.
@@ -512,6 +516,25 @@ func (h *blake2sHMAC) Sum(b []byte) []byte {
 
 // Err reports a failure that Sum could not, hash.Hash having no error return.
 func (h *blake2sHMAC) Err() error { return h.err }
+
+// Close zeroes the block-sized key, which is the one buffer in this type that
+// OUTLIVES a Sum.
+//
+// Everything else here is scratch and already zeroed on the way out: both pads
+// by defer, the inner digest, and the long-key digest. The key persisted, and
+// without a Close device.closeHash found no io.Closer and did nothing, so a
+// 64-byte array holding the HKDF pseudorandom key was simply dropped on the
+// heap. suitewolf's hmacHash has zeroed its owned key since jd8h.1; this is
+// the same contract on the other backend.
+//
+// There is no C context to release, so this returns nil and is idempotent.
+func (h *blake2sHMAC) Close() error {
+	wcadapt.Zero(h.key[:])
+	h.state = wolfSSL.Blake2s{}
+	h.inited = false
+	h.err = ErrClosed
+	return nil
+}
 
 func (h *blake2sHMAC) Size() int      { return blake2sHashSize }
 func (h *blake2sHMAC) BlockSize() int { return blake2sBlockSize }

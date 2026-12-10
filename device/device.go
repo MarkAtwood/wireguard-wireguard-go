@@ -432,6 +432,13 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 			device.log.Errorf("%v - cannot precompute the shared secret under its suite, disabling it: %v", peer, err)
 			ss = nil
 		}
+		/* The secret being replaced was derived from the identity now being
+		 * retired, and it is the key input to the KDF2 that seals the
+		 * initiation timestamp -- which is what authenticates the initiator.
+		 * Holding a stale one lets an attacker who can read this process's
+		 * memory forge initiations impersonating that peer, so it does not get
+		 * to sit on recyclable heap with its bytes intact. */
+		setZero(handshake.precomputedStaticStatic)
 		handshake.precomputedStaticStatic = ss
 		expiredPeers = append(expiredPeers, peer)
 	}

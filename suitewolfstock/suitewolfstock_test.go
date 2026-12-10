@@ -3,7 +3,9 @@ package suitewolfstock
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -686,5 +688,99 @@ func TestBLAKE2sHashSumDoesNotConsume(t *testing.T) {
 	}
 	if extended := h.Sum(nil); bytes.Equal(extended, first) {
 		t.Fatal("a Write after Sum did not reach the digest")
+	}
+}
+
+// TestBLAKE2sHMACLongKey executes the RFC 2104 long-key branch, which no test
+// reached before.
+//
+// A key longer than the 64-byte block is replaced by its own digest. That
+// branch is hand-written here, it is the only part of this construction that a
+// short key never touches, and it is unreachable from this suite -- whose keys
+// are all one hash wide -- so nothing was exercising it. The oracle is
+// crypto/hmac over x/crypto/blake2s, which implements the same rule.
+func TestBLAKE2sHMACLongKey(t *testing.T) {
+	newOracle := func(key []byte) hash.Hash {
+		return hmac.New(func() hash.Hash {
+			h, err := blake2s.New256(nil)
+			if err != nil {
+				t.Fatalf("blake2s.New256: %v", err)
+			}
+			return h
+		}, key)
+	}
+
+	msg := []byte("a message hashed under an over-long key")
+
+	for _, n := range []int{65, 64, 63, 100, 200} {
+		t.Run(fmt.Sprintf("key_%d_bytes", n), func(t *testing.T) {
+			key := make([]byte, n)
+			for i := range key {
+				key[i] = byte(i*3 + 1)
+			}
+
+			h, err := NewBLAKE2sHMAC(key)
+			if err != nil {
+				t.Fatalf("NewBLAKE2sHMAC with a %d byte key: %v", n, err)
+			}
+			defer h.(*blake2sHMAC).Close()
+			if _, err := h.Write(msg); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			got := h.Sum(nil)
+
+			oracle := newOracle(key)
+			oracle.Write(msg)
+			if want := oracle.Sum(nil); !bytes.Equal(got, want) {
+				t.Fatalf("%d byte key: wolfCrypt gave %x, x/crypto gave %x", n, got, want)
+			}
+		})
+	}
+}
+
+// TestBLAKE2sHMACClose covers the key buffer that outlives a Sum.
+//
+// Everything else in this type is scratch and zeroed on the way out; the
+// block-sized key persisted, and without a Close device.closeHash found no
+// io.Closer and did nothing, so the HKDF pseudorandom key was dropped on the
+// heap intact. suitewolf's hmacHash has zeroed its owned key since jd8h.1.
+func TestBLAKE2sHMACClose(t *testing.T) {
+	key := unhex(t, katHMACKey)
+	h, err := NewBLAKE2sHMAC(key)
+	if err != nil {
+		t.Fatalf("NewBLAKE2sHMAC: %v", err)
+	}
+	hm := h.(*blake2sHMAC)
+
+	if _, err := h.Write([]byte(katMessage)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got := h.Sum(nil); !bytes.Equal(got, unhex(t, katBLAKE2sHMAC)) {
+		t.Fatal("the MAC is wrong before Close, so the rest proves nothing")
+	}
+
+	if err := hm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i, b := range hm.key {
+		if b != 0 {
+			t.Fatalf("key byte %d is %#x after Close", i, b)
+		}
+	}
+	if !errors.Is(hm.Err(), ErrClosed) {
+		t.Errorf("Err after Close = %v, want ErrClosed", hm.Err())
+	}
+	if _, err := h.Write([]byte("more")); !errors.Is(err, ErrClosed) {
+		t.Errorf("Write after Close = %v, want ErrClosed", err)
+	}
+	// Idempotent, so a deferred Close beside an explicit one is safe.
+	if err := hm.Close(); err != nil {
+		t.Errorf("second Close: %v", err)
+	}
+
+	// device.closeHash reaches this by interface assertion, which the
+	// compile-time assertion in the source now pins.
+	if _, ok := h.(io.Closer); !ok {
+		t.Error("blake2sHMAC no longer implements io.Closer, so closeHash would stop releasing it")
 	}
 }

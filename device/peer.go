@@ -262,6 +262,20 @@ func (peer *Peer) ZeroAndFlushAll() {
 	handshake.mutex.Lock()
 	device.indexTable.Delete(handshake.localIndex)
 	handshake.Clear()
+	/* The static-static secret, which Clear deliberately does NOT touch
+	 * because it has to survive between handshakes.
+	 *
+	 * Here it does not: this runs from Stop, so the peer is going away for
+	 * good, and it is the longest-lived raw Diffie-Hellman output in the
+	 * process. It is the key input to the KDF2 that seals the initiation
+	 * timestamp, which is what authenticates the initiator, so leaving it on
+	 * recyclable heap lets anyone who can read this process's memory forge
+	 * initiations impersonating that peer.
+	 *
+	 * ExpireCurrentKeypairs also calls Clear and must NOT do this: that is a
+	 * rekey, not a removal, and the peer keeps handshaking. */
+	setZero(handshake.precomputedStaticStatic)
+	handshake.precomputedStaticStatic = nil
 	handshake.mutex.Unlock()
 
 	peer.FlushStagedPackets()

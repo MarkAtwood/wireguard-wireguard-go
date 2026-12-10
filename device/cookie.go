@@ -333,7 +333,28 @@ func (st *CookieChecker) CreateReply(
 	msg []byte,
 	recv uint32,
 	src []byte,
-) (*MessageCookieReply, error) {
+) (reply *MessageCookieReply, err error) {
+	/* The cookie AEAD's Seal below panics on a wolfCrypt failure, because
+	 * cipher.AEAD gives it no error return, and this runs in RoutineHandshake
+	 * -- a goroutine with no recover, so a panic exits the process.
+	 *
+	 * The whole path is PRE-AUTHENTICATION: mac1 is keyed on this device's
+	 * public static key, so any off-path sender computes it with no key
+	 * material, and mac2 must fail before a sender holds a cookie. So an
+	 * unauthenticated sender that knows the public key floods the device into
+	 * under-load and the first cookie reply kills the daemon.
+	 *
+	 * A refused reply is the correct failure: the sender simply gets no
+	 * cookie. accept() also trial-seals the cookie AEAD so such a suite is
+	 * never served, but this is the guard that makes the path non-fatal if
+	 * anything reaches it anyway. */
+	defer func() {
+		if r := recover(); r != nil {
+			reply, err = nil, fmt.Errorf("suite %q could not seal a cookie reply: %v: %w",
+				s.Name(), r, errNoSuite)
+		}
+	}()
+
 	keys, err := st.keys(s)
 	if err != nil {
 		return nil, err
@@ -385,7 +406,7 @@ func (st *CookieChecker) CreateReply(
 		return nil, fmt.Errorf("constructing the cookie cipher: %w", err)
 	}
 
-	reply := new(MessageCookieReply)
+	reply = new(MessageCookieReply)
 	reply.Type = MessageCookieReplyType
 	reply.Receiver = recv
 	reply.Nonce = make([]byte, aead.NonceSize())

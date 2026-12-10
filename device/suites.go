@@ -274,6 +274,32 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 		}
 	}
 
+	/* The cookie AEAD has to be able to ENCRYPT, not merely report its
+	 * geometry.
+	 *
+	 * wire.LayoutFor constructs it but reads only NonceSize and Overhead,
+	 * which are pure-Go constants and succeed with no algorithm compiled in,
+	 * and checkTransportAEAD's trial covers NewAEAD only. So the cookie AEAD
+	 * was the one role never sealed before its first real use -- and that use
+	 * is on an unauthenticated path in a goroutine, where a wolfCrypt failure
+	 * is a panic and therefore a remote process kill.
+	 *
+	 * Checked at ACCEPTANCE rather than per session, because the cookie path
+	 * needs no session: a device under flood answers from the accept set
+	 * alone. Refusing the suite here is failing closed at configuration time,
+	 * which is where an operator can see it.
+	 *
+	 * Not hypothetical for the stock suite: go-wolfssl stubs
+	 * wc_XChaCha20Poly1305_Encrypt under HAVE_XCHACHA, guarded SEPARATELY
+	 * from the HAVE_CHACHA that gates the handshake and transport AEAD, so a
+	 * build can hold a fully working stock suite whose cookie reply cannot be
+	 * sealed. */
+	if cookieAEAD, err := s.NewCookieAEAD(make([]byte, s.AEADKeySize)); err != nil {
+		return wire.Layout{}, fmt.Errorf("%q cannot construct its cookie aead: %w", name, err)
+	} else if err := trialSeal(s.Name(), cookieAEAD); err != nil {
+		return wire.Layout{}, fmt.Errorf("%q: %w", name, err)
+	}
+
 	/* Re-accepting a suite replaces its entry, so release the lengths it
 	 * already holds before claiming them again. Without this a configuration
 	 * reload inflates the counts and the length gate outlives the suite. */

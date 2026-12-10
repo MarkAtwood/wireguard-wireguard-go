@@ -7,7 +7,9 @@ package device
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -529,6 +531,98 @@ func TestCookieStateIsClearedOnASuiteChange(t *testing.T) {
 		peer.cookieGenerator.RUnlock()
 		if !kept {
 			t.Error("re-pinning the same suite discarded a live cookie")
+		}
+	})
+}
+
+// cookiePanicSuite builds a suite whose COOKIE AEAD cannot encrypt while
+// everything else works, which is the shape a libwolfssl without
+// --enable-xchacha produces: go-wolfssl guards HAVE_XCHACHA separately from
+// the HAVE_CHACHA that gates the handshake and transport AEAD, so the stock
+// suite comes up fully functional and only its cookie reply cannot be sealed.
+type cookiePanicAEAD struct{ cipher.AEAD }
+
+func (cookiePanicAEAD) NonceSize() int { return 24 }
+func (cookiePanicAEAD) Overhead() int  { return 16 }
+func (cookiePanicAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
+	panic("suitewolfstock: XChaCha20-Poly1305 seal failed: NOT_COMPILED_IN")
+}
+
+// TestACookieAEADThatCannotSealIsRefusedNotFatal covers a full remote DoS.
+//
+// CreateReply's Seal runs in RoutineHandshake, a goroutine with no recover, so
+// a wolfCrypt failure there exits the process. The whole path is
+// pre-authentication: mac1 is keyed on this device's PUBLIC static key, so any
+// off-path sender computes it with no key material, and mac2 must fail before
+// a sender holds a cookie. So an unauthenticated sender that knows the public
+// key floods the device into under-load and the first cookie reply kills the
+// daemon.
+//
+// The cookie AEAD was also the one role never trial-sealed: wire.LayoutFor
+// constructs it but reads only NonceSize and Overhead, which are pure-Go
+// constants that succeed with no algorithm compiled in, and
+// checkTransportAEAD's trial covers NewAEAD only.
+func TestACookieAEADThatCannotSealIsRefusedNotFatal(t *testing.T) {
+	probe := randDevice(t)
+	base, ok := probe.acceptedSuite(LegacyHandshakeName)
+	if !ok {
+		t.Fatal("a fresh device does not accept the deployed suite")
+	}
+	probe.Close()
+
+	t.Run("such a suite is refused at acceptance", func(t *testing.T) {
+		device := randDevice(t)
+		defer device.Close()
+
+		crafted := *base
+		crafted.NewCookieAEAD = func(key []byte) (cipher.AEAD, error) {
+			return cookiePanicAEAD{}, nil
+		}
+
+		device.suites.Lock()
+		_, err := device.accept(&crafted)
+		device.suites.Unlock()
+		if err == nil {
+			t.Fatal("a suite whose cookie AEAD cannot seal was accepted, so a flood would kill the daemon")
+		}
+		if !strings.Contains(err.Error(), "cannot encrypt") {
+			t.Errorf("error %q does not say the cookie aead cannot encrypt", err)
+		}
+	})
+
+	t.Run("CreateReply refuses rather than unwinding the worker", func(t *testing.T) {
+		// Defence in depth: even reached directly, the reply is dropped and
+		// the goroutine survives.
+		crafted := *base
+		crafted.NewCookieAEAD = func(key []byte) (cipher.AEAD, error) {
+			return cookiePanicAEAD{}, nil
+		}
+
+		var checker CookieChecker
+		var pk NoisePublicKey
+		raw := make([]byte, 65)
+		raw[0] = 4
+		if err := pk.SetBytes(raw); err != nil {
+			t.Fatalf("building a public key: %v", err)
+		}
+		checker.Init(pk)
+
+		msg := make([]byte, 148)
+		reply, err := checker.CreateReply(&crafted, msg, 1, []byte{10, 0, 0, 1, 0, 80})
+		if err == nil {
+			t.Fatal("CreateReply returned no error for a cookie AEAD that panics")
+		}
+		if reply != nil {
+			t.Error("CreateReply returned a reply alongside an error")
+		}
+	})
+
+	t.Run("a working cookie AEAD is still accepted", func(t *testing.T) {
+		// The trial must not refuse every suite, or no device would serve.
+		device := randDevice(t)
+		defer device.Close()
+		if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+			t.Fatalf("a working suite was refused: %v", err)
 		}
 	})
 }
