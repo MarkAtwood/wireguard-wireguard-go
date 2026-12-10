@@ -927,3 +927,148 @@ func BenchmarkCookieReply(b *testing.B) {
 		}
 	}
 }
+
+// TestCookieReplyNonceIsGeneratedNotConstant pins that the reply nonce is
+// actually generated, which nothing asserted.
+//
+// The cookie AEAD's key is H("cookie--" || pk), derived from the responder's
+// own static public key, so it is the same for every reply the device will
+// ever send -- cookie.go:494-496 says so in as many words. The nonce is the
+// only thing separating those invocations, and under AES-256-GCM a repeated
+// (key, nonce) pair leaks the GHASH subkey and from there forges replies.
+//
+// Before this test, deleting the randomBytes call in CreateReply left the
+// nonce all-zero from its make() and every test in the tree still passed:
+// cookie_test.go:382 asserted len(reply.Nonce) and nothing else, and no test
+// anywhere compared two replies. Interop cannot catch it either, at any suite
+// and under any load, because the nonce travels on the wire and Open uses
+// whatever Seal used -- so both ends agree however constant it is. That makes
+// this one of the few surfaces where no oracle outside the package can help
+// and a unit assertion is the only available guard.
+//
+// Two replies to the SAME source address are the sharp case. The cookie
+// plaintext is MAC(secret, src) and the secret rotates only every
+// CookieRefreshTime, so within one test both replies seal identical bytes
+// under an identical key. Any difference in the sealed output is the nonce
+// doing its job, and identical sealed output is exactly the nonce-reuse
+// condition rather than a proxy for it.
+func TestCookieReplyNonceIsGeneratedNotConstant(t *testing.T) {
+	registerChaCha20ForTest(t)
+
+	sk, _, err := newKeyPair(testKEX())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := sk.publicKeyOrFatal(t)
+	src := []byte{192, 168, 13, 37}
+
+	s, layout := testSuite(t, LegacyHandshakeName)
+
+	var (
+		generator CookieGenerator
+		checker   CookieChecker
+	)
+	generator.Init(pk)
+	checker.Init(pk)
+	t.Cleanup(checker.Close)
+
+	msg := make([]byte, layout.InitiationSize())
+	if err := generator.AddMacs(s, msg); err != nil {
+		t.Fatalf("AddMacs: %v", err)
+	}
+
+	const sender = uint32(0x01020304)
+	first, err := checker.CreateReply(s, msg, sender, src)
+	if err != nil {
+		t.Fatalf("CreateReply: %v", err)
+	}
+	second, err := checker.CreateReply(s, msg, sender, src)
+	if err != nil {
+		t.Fatalf("CreateReply, second: %v", err)
+	}
+
+	// Catches the nonce never being written at all.
+	if isZero(first.Nonce) {
+		t.Error("the reply nonce is all zeros, so it was never generated")
+	}
+	// Catches a nonce that is written once and then fixed, which all-zero
+	// alone would miss.
+	if bytes.Equal(first.Nonce, second.Nonce) {
+		t.Error("two replies carry the same nonce, so the key is reused under one nonce")
+	}
+	// The consequence itself: one key, one plaintext, two seals.
+	if bytes.Equal(first.Cookie, second.Cookie) {
+		t.Error("two replies to one source sealed identically, which is (key, nonce) reuse")
+	}
+}
+
+// TestCookieMAC2SecretIsRandomizedNotZero pins that the mac2 secret is
+// generated, which nothing asserted either.
+//
+// The cookie a responder issues is MAC(secret, src), and mac2 is keyed by that
+// cookie. The secret is the whole proof-of-address: an all-zero secret makes
+// every cookie computable by anyone who knows the construction, so an off-path
+// sender can produce a valid mac2 without ever having received a reply, which
+// is the entire property the under-load path exists to establish.
+//
+// Deleting the randomBytes call at cookie.go:460 while keeping the
+// secretSet timestamp left every test in the tree passing. The external-vector
+// test writes the secret itself (cookie_test.go:718), the round-trip tests only
+// need both halves to agree, negative_handshake_test.go:435 asserts CheckMAC2
+// is false, and the freshness probe reads secretSet rather than the bytes. As
+// with the reply nonce, interop is no help: only the responder ever touches the
+// secret, so a zero secret changes nothing observable between two peers.
+//
+// A fresh checker's secret is legitimately zero -- Init does not seed it, and
+// it is never used in that state, because CheckMAC2 gates on secretSet's age
+// and CreateReply rotates before deriving. So the assertion has to follow a
+// rotation, which the zero-valued secretSet on a new checker guarantees the
+// first CreateReply performs.
+func TestCookieMAC2SecretIsRandomizedNotZero(t *testing.T) {
+	registerChaCha20ForTest(t)
+
+	sk, _, err := newKeyPair(testKEX())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := sk.publicKeyOrFatal(t)
+	src := []byte{10, 0, 0, 1}
+
+	s, layout := testSuite(t, LegacyHandshakeName)
+
+	var (
+		generator CookieGenerator
+		checker   CookieChecker
+	)
+	generator.Init(pk)
+	checker.Init(pk)
+	t.Cleanup(checker.Close)
+
+	msg := make([]byte, layout.InitiationSize())
+	if err := generator.AddMacs(s, msg); err != nil {
+		t.Fatalf("AddMacs: %v", err)
+	}
+
+	checker.RLock()
+	unseeded := isZero(checker.mac2.secret[:])
+	checker.RUnlock()
+	if !unseeded {
+		t.Fatal("Init seeded the secret; this test can no longer prove the rotation generated it")
+	}
+
+	if _, err := checker.CreateReply(s, msg, 0x01020304, src); err != nil {
+		t.Fatalf("CreateReply: %v", err)
+	}
+
+	checker.RLock()
+	secret := bytes.Clone(checker.mac2.secret[:])
+	set := checker.mac2.secretSet
+	checker.RUnlock()
+
+	if isZero(secret) {
+		t.Error("the mac2 secret is all zeros after a rotation, so any sender can compute a cookie")
+	}
+	if set.IsZero() {
+		t.Error("the rotation did not record a time, so freshness cannot be judged")
+	}
+}
