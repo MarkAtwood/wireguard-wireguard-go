@@ -397,3 +397,92 @@ func TestPrivateKeyOfAnyRegisteredLengthIsConfigurable(t *testing.T) {
 		}
 	})
 }
+
+// TestAllZeroPrivateKeyRemovesTheIdentity covers the UAPI contract that an
+// all-zero private_key de-keys an interface, which is what wg and wgctrl send.
+//
+// It was broken and no test covered it, which is why it survived. The baseline
+// installed the zero key because its publicKey() had no error return; this
+// feature's error return made the derivation fail first, so SetPrivateKey
+// returned before installing anything and the device kept the key an operator
+// had asked to remove. Reporting that error rather than discarding it only
+// made the refusal visible.
+func TestAllZeroPrivateKeyRemovesTheIdentity(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	// A real peer with a live precomputed secret, so there is something that
+	// de-keying has to tear down.
+	peerSK, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a peer identity: %v", err)
+	}
+	peer, err := device.NewPeer(peerSK.publicKeyOrFatal(t))
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	peer.handshake.mutex.RLock()
+	hadSecret := !isZero(peer.handshake.precomputedStaticStatic)
+	peer.handshake.mutex.RUnlock()
+	if !hadSecret {
+		t.Fatal("the peer has no precomputed secret, so this proves nothing")
+	}
+	if device.staticIdentity.privateKey.IsZero() {
+		t.Fatal("the device starts with no key, so this proves nothing")
+	}
+
+	// First, establish that wolfCrypt really does refuse a zero scalar, which
+	// is the mechanism that made the derivation path fail. Stated in the bead
+	// as unverified; verified here.
+	var zeroSK NoisePrivateKey
+	if err := zeroSK.SetBytes(make([]byte, 32)); err != nil {
+		t.Fatalf("building an all-zero key: %v", err)
+	}
+	if !zeroSK.IsZero() {
+		t.Fatal("a 32-byte zero key does not report IsZero")
+	}
+	if _, err := zeroSK.publicKey(testKEX()); err == nil {
+		t.Error("wolfCrypt derived a public key from a zero scalar; the bead's mechanism is wrong")
+	}
+
+	// The UAPI line wg sends to de-key.
+	if err := device.IpcSet("private_key=" + strings.Repeat("00", 32) + "\n"); err != nil {
+		t.Fatalf("de-keying over UAPI: %v", err)
+	}
+
+	if !device.staticIdentity.privateKey.IsZero() {
+		t.Error("the device kept its key after being asked to remove it")
+	}
+	if !device.staticIdentity.publicKey.IsZero() {
+		t.Error("the device kept a public key with no private key behind it")
+	}
+
+	// De-keying has to disable the handshakes, not merely forget the key.
+	peer.handshake.mutex.RLock()
+	stillHasSecret := !isZero(peer.handshake.precomputedStaticStatic)
+	peer.handshake.mutex.RUnlock()
+	if stillHasSecret {
+		t.Error("the peer kept a static-static secret computed under the removed key")
+	}
+
+	// The dump omits the key, so the configuration round trips.
+	conf, err := device.IpcGet()
+	if err != nil {
+		t.Fatalf("IpcGet: %v", err)
+	}
+	if strings.Contains(conf, "private_key=") {
+		t.Errorf("the dump still reports a private key:\n%s", conf)
+	}
+
+	// And a real key can be installed again afterwards.
+	fresh, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a replacement identity: %v", err)
+	}
+	if err := device.IpcSet("private_key=" + hex.EncodeToString(fresh.Bytes()) + "\n"); err != nil {
+		t.Fatalf("re-keying after de-keying: %v", err)
+	}
+	if device.staticIdentity.privateKey.IsZero() {
+		t.Error("the replacement key was not installed")
+	}
+}

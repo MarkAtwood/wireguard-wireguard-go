@@ -254,8 +254,32 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 
 	// remove peers with matching public keys
 
+	/* An all-zero private key REMOVES this device's identity. That is the UAPI
+	 * contract and it is what wg and wgctrl send to de-key an interface, so it
+	 * has to be INSTALLED rather than derived from.
+	 *
+	 * Only the derivation is skipped, deliberately: the rest of this function
+	 * is what de-keying means. The accept set is left alone, because
+	 * staticIdentityUsableWith admits every suite while there is no key; the
+	 * pre-computation loop below gets (nil, nil) from staticStatic for a zero
+	 * key and so clears every peer's static-static secret, which is what makes
+	 * the handshakes refuse; and ExpireCurrentKeypairs tears down the sessions
+	 * already running under the key being removed.
+	 *
+	 * Deriving instead leaves the old key live. wolfCrypt refuses a zero
+	 * scalar -- ecc_check_privkey_range returns ECC_PRIV_KEY_E on mp_iszero,
+	 * citing SP 800-56Ar3 5.6.2.1.2, in the unconditional branch -- so
+	 * publicKey() errors and this function used to return before installing
+	 * anything. The baseline installed it, because its publicKey() had no
+	 * error return; the error return this feature added is what broke
+	 * de-keying, and reporting that error rather than discarding it only made
+	 * the refusal visible. */
 	kex := device.kex()
-	publicKey, err := sk.publicKey(kex)
+	var publicKey NoisePublicKey
+	var err error
+	if !sk.IsZero() {
+		publicKey, err = sk.publicKey(kex)
+	}
 	if err != nil {
 		for _, peer := range lockedPeers {
 			peer.handshake.mutex.RUnlock()
