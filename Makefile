@@ -22,10 +22,22 @@ wolfguard-go: $(wildcard *.go) $(wildcard */*.go)
 install: wolfguard-go
 	@install -v -d "$(DESTDIR)$(BINDIR)" && install -v -m 0755 "$<" "$(DESTDIR)$(BINDIR)/wolfguard-go"
 
-test:
+# Both configurations, because the stockinterop build is a shipping artifact
+# and the tag is the only thing that compiles it. device/backend_stockinterop.go
+# and device/stocksuite_wolf_test.go are both behind //go:build stockinterop, so
+# a plain `go test ./...` never builds the registration that artifact ships nor
+# the test that asserts its primitives are wolfCrypt's rather than Go's. A build
+# break or a mis-wired Register() there used to pass `make test` green
+# (WOLFGUARD-AGILITY-ru33.63).
+test: test-default test-stockinterop
+
+test-default:
 	go test ./...
+
+test-stockinterop:
+	go test -tags stockinterop ./...
 
 clean:
 	rm -f wolfguard-go
 
-.PHONY: all clean test install generate-version-and-build
+.PHONY: all clean test test-default test-stockinterop install generate-version-and-build
