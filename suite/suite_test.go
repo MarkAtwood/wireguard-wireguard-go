@@ -366,3 +366,90 @@ func TestInitialstateHonoursErrHash(t *testing.T) {
 		t.Fatalf("HashErr returned %v, want the reported failure", got)
 	}
 }
+
+// TestResolveRejectsAnIncompleteFamily exercises the two sentinels nothing
+// referenced.
+//
+// Both report a build defect rather than anything a peer did, which is why
+// they are reported at resolution and never reached on a packet path. The KDF
+// half worked, because RegisterKDF stores its struct verbatim. The AEAD half
+// could not fire at all: RegisterAEAD wrapped each constructor in a closure
+// and a closure literal is never a nil func value, so a backend that omitted
+// New or NewCookie resolved with a nil error and nil-panicked at the first
+// construction -- for NewCookie, on the pre-authentication cookie-reply path,
+// in a goroutine.
+//
+// Every member is covered rather than one of each, because the point of the
+// guard is the whole family and the arms are independent.
+func TestResolveRejectsAnIncompleteFamily(t *testing.T) {
+	newAEAD := func(key []byte) (cipher.AEAD, error) { return stubAEAD{overhead: 16}, nil }
+	newHash := func() hash.Hash { return stubHash{n: 32} }
+	newKeyed := func(key []byte) (hash.Hash, error) { return stubHash{n: 32}, nil }
+
+	completeKDF := KDF{NewHash: newHash, NewHMAC: newKeyed, NewMAC: newKeyed, MACSize: 32}
+	completeAEAD := AEAD{KeySize: 32, New: newAEAD, NewCookie: newAEAD}
+
+	for _, tc := range []struct {
+		name string
+		kdf  KDF
+		aead AEAD
+		want error
+	}{
+		{
+			name: "a kdf without NewHash",
+			kdf:  KDF{NewHMAC: newKeyed, NewMAC: newKeyed, MACSize: 32},
+			aead: completeAEAD, want: ErrIncompleteKDF,
+		},
+		{
+			name: "a kdf without NewHMAC",
+			kdf:  KDF{NewHash: newHash, NewMAC: newKeyed, MACSize: 32},
+			aead: completeAEAD, want: ErrIncompleteKDF,
+		},
+		{
+			// The member a backend written before mac1 existed would omit, and
+			// a nil one would panic inside a mac1 over an unauthenticated
+			// packet.
+			name: "a kdf without NewMAC",
+			kdf:  KDF{NewHash: newHash, NewHMAC: newKeyed, MACSize: 32},
+			aead: completeAEAD, want: ErrIncompleteKDF,
+		},
+		{
+			name: "a kdf without a mac size",
+			kdf:  KDF{NewHash: newHash, NewHMAC: newKeyed, NewMAC: newKeyed},
+			aead: completeAEAD, want: ErrIncompleteKDF,
+		},
+		{
+			name: "an aead without New",
+			kdf:  completeKDF,
+			aead: AEAD{KeySize: 32, NewCookie: newAEAD}, want: ErrIncompleteAEAD,
+		},
+		{
+			// The dangerous one: its first construction is on the cookie-reply
+			// path.
+			name: "an aead without NewCookie",
+			kdf:  completeKDF,
+			aead: AEAD{KeySize: 32, New: newAEAD}, want: ErrIncompleteAEAD,
+		},
+		{
+			name: "an aead without a key size",
+			kdf:  completeKDF,
+			aead: AEAD{New: newAEAD, NewCookie: newAEAD}, want: ErrIncompleteAEAD,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTables()
+			t.Cleanup(clearTables)
+			RegisterKEX("P-256", stubKEX{pubLen: 65, privLen: 32})
+			RegisterKDF("HKDF-SHA-256", tc.kdf)
+			RegisterAEAD("AEAD_AES_256_GCM", tc.aead)
+
+			s, err := Resolve("P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM")
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Resolve error = %v, want %v", err, tc.want)
+			}
+			if s != nil {
+				t.Errorf("Resolve returned a suite alongside the error: %+v", s)
+			}
+		})
+	}
+}

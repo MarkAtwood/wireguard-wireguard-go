@@ -275,6 +275,21 @@ var (
 // and the short-key direction is a silent downgrade. Registration applies this
 // to every backend, so an implementation cannot opt out.
 func exactKey(n int, f func(key []byte) (cipher.AEAD, error)) func(key []byte) (cipher.AEAD, error) {
+	// A nil constructor stays nil, so that Resolve's family check can still
+	// see it. A closure literal is never a nil func value, so wrapping one
+	// here made both nil arms of that check dead: a backend that registered a
+	// name without one of its constructors resolved cleanly and nil-panicked
+	// at the first use instead. For NewCookie that use is on the cookie-reply
+	// path, which is pre-authentication and in a goroutine.
+	//
+	// Rejecting inside RegisterAEAD was the alternative. This is the arm that
+	// keeps the contract ErrIncompleteAEAD's doc comment states -- reported at
+	// resolution, never reached on a packet path -- because RegisterAEAD has
+	// no error return, so it could only panic or silently decline, and
+	// declining would surface as ErrUnknownAEAD, which says something else.
+	if f == nil {
+		return nil
+	}
 	return func(key []byte) (cipher.AEAD, error) {
 		if len(key) != n {
 			return nil, fmt.Errorf("got %d bytes, need exactly %d: %w", len(key), n, ErrKeySize)
