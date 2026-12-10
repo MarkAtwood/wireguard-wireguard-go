@@ -197,7 +197,18 @@ func (h *sha256Hash) Sum(b []byte) []byte {
 	return append(b, out...)
 }
 
+// Reset re-initialises the context so the value can take another message.
+//
+// A closed hash stays closed. Close latches ErrClosed precisely so that a
+// later use fails loudly, and Reset is part of hash.Hash itself, so without
+// this guard the latch is removable through the interface the suite hands out
+// -- Close's own doc comment promises the opposite. hmacHash.Reset has guarded
+// this since it was written; these two plain types did not, which is the
+// divergence that let the keyed version of the same bug reach HEAD.
 func (h *sha256Hash) Reset() {
+	if errors.Is(h.err, ErrClosed) {
+		return
+	}
 	wolfSSL.Wc_Sha256Free(&h.ctx)
 	h.err = nil
 	if ret := wolfSSL.Wc_InitSha256_ex(&h.ctx, nil, wolfSSL.INVALID_DEVID); ret != 0 {
@@ -592,7 +603,13 @@ func (h *sha384Hash) Close() error {
 	return nil
 }
 
+// Reset drops the buffered input so the value can take another message.
+//
+// A closed hash stays closed, for the reason sha256Hash.Reset gives.
 func (h *sha384Hash) Reset() {
+	if errors.Is(h.err, ErrClosed) {
+		return
+	}
 	h.buf = nil
 	h.err = nil
 }

@@ -1070,3 +1070,87 @@ func TestP256RejectsBadPeerPoints(t *testing.T) {
 		}
 	})
 }
+
+// TestResetDoesNotReviveAClosedHash covers every hash type this package hands
+// out, not only the HMAC.
+//
+// Reset is part of hash.Hash itself, so a type that clears its latched
+// ErrClosed there lets any caller undo Close through the interface the suite
+// hands out -- while Close's doc comment promises that the latch makes a later
+// use fail loudly rather than return a zero digest. Only hmacHash guarded it,
+// and its own subtest in TestHMACClose covered only hmacHash, so the two plain
+// types diverged unnoticed. The table is what stops a fifth type diverging
+// again.
+//
+// The message is written before Close so that a revived context would produce
+// a digest of real data rather than of nothing: an all-zero Sum is the
+// observable that distinguishes a latched hash from a working one.
+func TestResetDoesNotReviveAClosedHash(t *testing.T) {
+	key := []byte("a key long enough to be a key")
+
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T) hash.Hash
+	}{
+		{"sha256", func(*testing.T) hash.Hash { return NewSHA256() }},
+		{"sha384", func(*testing.T) hash.Hash { return NewSHA384() }},
+		{"hmac-sha256", func(t *testing.T) hash.Hash {
+			h, err := newHMAC(wolfSSL.WC_SHA256, sha256Size)(key)
+			if err != nil {
+				t.Fatalf("newHMAC sha256: %v", err)
+			}
+			return h
+		}},
+		{"hmac-sha384", func(t *testing.T) hash.Hash {
+			h, err := newHMAC(wolfSSL.WC_SHA384, sha384Size)(key)
+			if err != nil {
+				t.Fatalf("newHMAC sha384: %v", err)
+			}
+			return h
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.make(t)
+			if _, err := h.Write([]byte("a message worth a real digest")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+
+			c, ok := h.(io.Closer)
+			if !ok {
+				t.Fatal("type does not implement io.Closer, so device.closeHash would not release it")
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			eh, ok := h.(suite.ErrHash)
+			if !ok {
+				t.Fatal("type does not implement suite.ErrHash, so a failed digest would look like a real one")
+			}
+			if got := eh.Err(); !errors.Is(got, ErrClosed) {
+				t.Fatalf("after Close Err() = %v, want ErrClosed", got)
+			}
+
+			h.Reset()
+
+			if got := eh.Err(); !errors.Is(got, ErrClosed) {
+				t.Fatalf("Reset cleared the latch to %v; Close promised a later use fails loudly", got)
+			}
+			// A revived context accepts more input and finalises it, so drive
+			// both halves rather than trusting the latched error alone.
+			_, _ = h.Write([]byte("a message worth a real digest"))
+			sum := h.Sum(nil)
+			if len(sum) != h.Size() {
+				t.Fatalf("Sum returned %d bytes, want %d", len(sum), h.Size())
+			}
+			for i, b := range sum {
+				if b != 0 {
+					t.Fatalf("Sum byte %d is %#x after Close+Reset; the hash was revived and returned a usable digest", i, b)
+				}
+			}
+			if got := eh.Err(); !errors.Is(got, ErrClosed) {
+				t.Fatalf("after Close+Reset+Sum Err() = %v, want ErrClosed", got)
+			}
+		})
+	}
+}
