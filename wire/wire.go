@@ -31,7 +31,19 @@
 // See DESIGN-2026-runtime-multisuite.md in the WOLFGUARD-AGILITY project.
 package wire
 
-//go:generate go run ./internal/gengolden -write
+// go:generate runs the VERIFIER, not the writer.
+//
+// gengolden's own documentation says rewriting moves the oracle and is a
+// deliberate act rather than a remedy for a failing test, and the directive
+// used to be wired to -write, which is the undeliberate thing. A developer
+// whose codec change failed the golden comparison had only to run
+// "go generate ./wire/..." -- the command the test's own failure message
+// named -- to overwrite the oracle and turn the test green, shipping a wire
+// format break with a passing suite.
+//
+// Rewriting is now explicit: run "go run ./internal/gengolden -write" by
+// hand, having established why the format moved.
+//go:generate go run ./internal/gengolden
 
 import (
 	"encoding/binary"

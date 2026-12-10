@@ -13,6 +13,7 @@ import (
 
 	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/suitestd"
+	"os/exec"
 )
 
 // deployedLayout is what the current build uses: P-256 public keys, a 16 byte
@@ -58,7 +59,7 @@ func loadGolden(t *testing.T) goldenData {
 	t.Helper()
 	raw, err := os.ReadFile(goldenFile)
 	if err != nil {
-		t.Fatalf("reading %s: %v (regenerate with: go generate ./wire/...)", goldenFile, err)
+		t.Fatalf("reading %s: %v (create it deliberately with: cd wire && go run ./internal/gengolden -write)", goldenFile, err)
 	}
 	var g goldenData
 	if err := json.Unmarshal(raw, &g); err != nil {
@@ -517,5 +518,36 @@ func TestCookieReplyRoundTrip(t *testing.T) {
 	}
 	if _, err := l.AppendCookieReply(nil, &CookieReply{Nonce: m.Nonce[:4], Cookie: m.Cookie}); !errors.Is(err, ErrFieldLength) {
 		t.Errorf("encoding accepted a nonce of the wrong length: %v", err)
+	}
+}
+
+// TestGoldenVerifierRuns runs the golden-file verifier as part of the suite.
+//
+// Without this the second implementation is consulted only when a human
+// remembers: go:generate is not run by go test, there is no CI step and no
+// Makefile target, so the golden file sat in the tree unchecked between
+// deliberate regenerations.
+//
+// That matters because of what the two implementations each cover. gengolden
+// marshals reflectively over fixed-size structs whose lengths are deliberately
+// not imported from device, while the code under test is the hand-written
+// append codec, so they are genuinely independent. But the size assertions
+// elsewhere in this file pin only the TOTAL lengths: a field reordering that
+// preserves them would be caught by the golden bytes and by nothing else.
+// Running the verifier is what makes "drift has to defeat both" true as
+// written rather than aspirational.
+func TestGoldenVerifierRuns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("the verifier compiles and runs a command")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("no go toolchain on PATH: %v", err)
+	}
+
+	// Verify mode: no -write, so this cannot move the oracle even if it fails.
+	cmd := exec.Command("go", "run", "./internal/gengolden")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the golden verifier failed, so the codec and the independent encoder disagree:\n%s", out)
 	}
 }

@@ -25,9 +25,14 @@
 // tests against the values the protocol actually uses, so drift has to defeat
 // both.
 //
-// Regenerate with:
+// Verify with, which is what go:generate runs:
 //
 //	go generate ./wire/...
+//
+// Rewrite with, deliberately and only once the reason the format moved is
+// understood, because rewriting moves the oracle:
+//
+//	cd wire && go run ./internal/gengolden -write
 package main
 
 import (
