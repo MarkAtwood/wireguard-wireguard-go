@@ -17,10 +17,10 @@ import (
 	"os/exec"
 )
 
-// deployedLayout is what the current build uses: P-256 public keys, a 16 byte
-// GCM tag, and full SHA-256 MACs.
 func init() { suitestd.Register() }
 
+// deployedLayout is what the current build uses: P-256 public keys, a 16 byte
+// GCM tag, and full SHA-256 MACs.
 var deployedLayout = Layout{PublicKeySize: 65, AEADOverhead: 16, MACSize: 32, CookieNonceSize: 16}
 
 // goldenFile holds the deployed handshake layout, marshalled with
