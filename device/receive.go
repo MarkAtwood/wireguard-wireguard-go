@@ -426,6 +426,10 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// unmarshal
 
+			/* Errorf for the same reason as the response branch below:
+			 * suiteForInitiation has already matched the body against the
+			 * resolved suite's framing, so a decode failure here is an
+			 * inconsistency in this build, not a packet. */
 			msg, err := elemLayout.ParseInitiation(elem.packet)
 			if err != nil {
 				device.log.Errorf("Failed to decode initiation message: %v", err)
@@ -457,6 +461,12 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// unmarshal
 
+			/* Errorf is correct here, unlike the resolution failures above:
+			 * ParseResponse fails on nothing but length, and
+			 * suiteForResponsePacket has already checked the packet against
+			 * the resolved suite's own ResponseSize, so reaching this means
+			 * the layout and the parser disagree, which is our defect rather
+			 * than anything a sender can produce. */
 			msg, err := elemLayout.ParseResponse(elem.packet)
 			if err != nil {
 				device.log.Errorf("Failed to decode response message: %v", err)

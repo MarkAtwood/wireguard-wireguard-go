@@ -1016,6 +1016,27 @@ func (device *Device) suiteForResponsePacket(packet []byte) (*suite.Suite, wire.
 	if s == nil {
 		return nil, wire.Layout{}, false
 	}
+	/* The length has to match the suite the INDEX resolved to, not merely some
+	 * accepted suite's.
+	 *
+	 * The pre-queue gate is a set membership test over every accepted suite's
+	 * ResponseSize, and this resolves by receiver index, so the two are
+	 * different quantities: with a SHA-256 and a SHA-384 suite both accepted,
+	 * which is the migration this product exists to perform, a response of one
+	 * suite's length passes the gate and reaches a handshake running the
+	 * other. Without this check it got as far as ParseResponse, whose only
+	 * failure mode is that same length, and the decode failure was reported at
+	 * a log level that is on by default -- an unauthenticated sender could
+	 * drive it, since mac1 is keyed on this device's public static key.
+	 *
+	 * Rejecting here puts it on the same quiet path as every other
+	 * unresolvable packet, and leaves the decode failure below genuinely
+	 * unreachable from the wire, which is what makes reporting THAT one as a
+	 * defect correct. suiteForInitiation has always checked its body length
+	 * for the same reason. */
+	if len(packet) != layout.ResponseSize() {
+		return nil, wire.Layout{}, false
+	}
 	return s, layout, true
 }
 

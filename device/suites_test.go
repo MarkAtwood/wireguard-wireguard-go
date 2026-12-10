@@ -721,3 +721,88 @@ func TestEveryHandshakeFitsTheReceiveBuffer(t *testing.T) {
 	t.Logf("largest handshake across %d accepted suites: %d bytes, receive buffer %d",
 		len(accepted), got, MaxMessageSize)
 }
+
+// TestResponseResolutionChecksTheResolvedSuitesLength covers the gap between
+// the pre-queue length gate and the per-handshake layout.
+//
+// acceptsResponseSize is a set test over EVERY accepted suite's ResponseSize,
+// while suiteForResponsePacket resolves by receiver index. With two suites
+// accepted -- the migration this product exists to perform -- a response of
+// one suite's length therefore passed the gate and reached a handshake running
+// the other, where ParseResponse failed on nothing but that length and the
+// failure was reported at a log level that is on by default. mac1 is keyed on
+// this device's public static key, so any sender could drive it.
+func TestResponseResolutionChecksTheResolvedSuitesLength(t *testing.T) {
+	device := randDevice(t)
+	defer device.Close()
+
+	legacy, ok := device.acceptedSuite(LegacyHandshakeName)
+	if !ok {
+		t.Fatal("a fresh device does not accept the deployed suite")
+	}
+	second, err := device.AcceptSuite([]byte(sha384SuiteName))
+	if err != nil {
+		t.Fatalf("accepting a second suite: %v", err)
+	}
+
+	legacyLayout, err := wire.LayoutFor(legacy)
+	if err != nil {
+		t.Fatalf("layout for the deployed suite: %v", err)
+	}
+	secondLayout, err := wire.LayoutFor(second)
+	if err != nil {
+		t.Fatalf("layout for the second suite: %v", err)
+	}
+	if legacyLayout.ResponseSize() == secondLayout.ResponseSize() {
+		t.Skip("the two accepted suites have equal response sizes, so there is no mismatch to construct")
+	}
+
+	// Both lengths pass the pre-queue gate, which is the premise.
+	if !device.acceptsResponseSize(legacyLayout.ResponseSize()) ||
+		!device.acceptsResponseSize(secondLayout.ResponseSize()) {
+		t.Fatal("the gate does not admit both accepted suites' response lengths")
+	}
+
+	// A peer with a handshake running the deployed suite, registered in the
+	// index table so a response can resolve to it.
+	peerSK, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a peer identity: %v", err)
+	}
+	peer, err := device.NewPeer(peerSK.publicKeyOrFatal(t))
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	peer.Start()
+	if _, err := device.CreateMessageInitiation(peer); err != nil {
+		t.Fatalf("CreateMessageInitiation: %v", err)
+	}
+	peer.handshake.mutex.RLock()
+	index := peer.handshake.localIndex
+	inForce, _ := peer.handshake.suiteInForce()
+	peer.handshake.mutex.RUnlock()
+	if index == 0 {
+		t.Fatal("the handshake has no local index, so no response can resolve to it")
+	}
+	if inForce != legacy {
+		t.Fatalf("the handshake runs %q, expected the deployed suite", inForce.Name())
+	}
+
+	// A packet carrying that receiver index, but the OTHER suite's length.
+	mismatched := make([]byte, secondLayout.ResponseSize())
+	binary.LittleEndian.PutUint32(mismatched[0:4], MessageResponseType)
+	binary.LittleEndian.PutUint32(mismatched[8:12], index)
+
+	if _, _, ok := device.suiteForResponsePacket(mismatched); ok {
+		t.Error("a response of another accepted suite's length resolved, so it would reach ParseResponse and an Errorf")
+	}
+
+	// The genuine length still resolves, so the check is not a blanket
+	// refusal.
+	wellFormed := make([]byte, legacyLayout.ResponseSize())
+	binary.LittleEndian.PutUint32(wellFormed[0:4], MessageResponseType)
+	binary.LittleEndian.PutUint32(wellFormed[8:12], index)
+	if _, _, ok := device.suiteForResponsePacket(wellFormed); !ok {
+		t.Error("a response of the resolved suite's own length was refused")
+	}
+}
