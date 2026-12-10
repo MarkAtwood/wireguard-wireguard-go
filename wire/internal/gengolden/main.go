@@ -58,7 +58,7 @@ import (
 // would let a change there move the oracle silently, which is the one thing
 // this command exists to catch. They were, in device/noise-protocol.go:
 //
-//	publicKeyLen  = NoisePublicKeySize            = 65
+//	publicKeyLen  = FrozenPublicKeySize           = 65
 //	tagLen        = wolfSSL.AES_BLOCK_SIZE        = 16 (AEAD tag)
 //	timestampLen  = tai64n.TimestampSize          = 12
 //	macLen        = wolfSSL.WC_SHA256_DIGEST_SIZE = 32
