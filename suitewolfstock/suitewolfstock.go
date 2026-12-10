@@ -308,6 +308,19 @@ func NewBLAKE2s128MAC(key []byte) (hash.Hash, error) {
 }
 
 func (h *blake2sHash) Reset() {
+	/* A closed hash stays closed, the guard suitewolf's hmacHash has had
+	 * since it was written and which its two plain hash types were given as
+	 * ru33.48. Close latches ErrClosed so that a later use fails loudly, and
+	 * Reset is part of hash.Hash itself, so without this the latch is
+	 * removable through the interface the suite hands out.
+	 *
+	 * For this type that is worse than a contract violation. Close zeroes
+	 * h.keyed, so a revived keyed BLAKE2s would re-key itself from 32 zero
+	 * bytes and compute a MAC under a key the caller never supplied,
+	 * reporting success from Write, Sum and Err (WOLFGUARD-AGILITY-ru33.5). */
+	if errors.Is(h.err, ErrClosed) {
+		return
+	}
 	h.err = nil
 	h.inited = false
 	h.state = wolfSSL.Blake2s{}
@@ -479,6 +492,15 @@ func NewBLAKE2sHMAC(key []byte) (hash.Hash, error) {
 // Reset restarts the inner hash over ipad, so the value can take another
 // message under the same key.
 func (h *blake2sHMAC) Reset() {
+	/* A closed HMAC stays closed; see blake2sHash.Reset.
+	 *
+	 * Close zeroes h.key, so without this the ipad below is rebuilt from 64
+	 * zero bytes and the value comes back as a fully usable HMAC-BLAKE2s
+	 * keyed with 0x36 repeated, reporting no error from Write, Sum or Err
+	 * (WOLFGUARD-AGILITY-ru33.5). */
+	if errors.Is(h.err, ErrClosed) {
+		return
+	}
 	h.err = nil
 	h.inited = false
 	h.state = wolfSSL.Blake2s{}

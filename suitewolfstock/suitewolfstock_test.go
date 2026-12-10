@@ -898,6 +898,88 @@ func TestTheTranscriptNonceVectorsMatchTheOracle(t *testing.T) {
 	}
 }
 
+// TestResetDoesNotReviveAClosedHash is the counterpart of suitewolf's test of
+// the same name, over this package's three hash types.
+//
+// Close latches ErrClosed so a later use fails loudly, and Reset is part of
+// hash.Hash itself, so without a guard the latch is removable through the
+// interface the suite hands out. For these two keyed types that is worse than
+// a contract violation: Close zeroes the owned key, so a revived value
+// re-keys itself from zeros and computes a MAC under a key the caller never
+// supplied, returning it as success (WOLFGUARD-AGILITY-ru33.5).
+//
+// suitewolf's hmacHash has guarded this since it was written, and its two
+// plain hash types were given the guard as ru33.48. These were the keyed form
+// of the same bug.
+func TestResetDoesNotReviveAClosedHash(t *testing.T) {
+	macKey := unhex(t, katMACKey)
+	hmacKey := unhex(t, katHMACKey)
+
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T) hash.Hash
+	}{
+		{"blake2s-256", func(*testing.T) hash.Hash { return NewBLAKE2s256() }},
+		{"blake2s-128-keyed", func(t *testing.T) hash.Hash {
+			h, err := NewBLAKE2s128MAC(macKey)
+			if err != nil {
+				t.Fatalf("NewBLAKE2s128MAC: %v", err)
+			}
+			return h
+		}},
+		{"hmac-blake2s", func(t *testing.T) hash.Hash {
+			h, err := NewBLAKE2sHMAC(hmacKey)
+			if err != nil {
+				t.Fatalf("NewBLAKE2sHMAC: %v", err)
+			}
+			return h
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.make(t)
+			if _, err := h.Write([]byte(katMessage)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+
+			c, ok := h.(io.Closer)
+			if !ok {
+				t.Fatal("type does not implement io.Closer, so device.closeHash would not release it")
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			eh, ok := h.(suite.ErrHash)
+			if !ok {
+				t.Fatal("type does not implement suite.ErrHash, so a failed digest would look like a real one")
+			}
+			if got := eh.Err(); !errors.Is(got, ErrClosed) {
+				t.Fatalf("after Close Err() = %v, want ErrClosed", got)
+			}
+
+			h.Reset()
+
+			if got := eh.Err(); !errors.Is(got, ErrClosed) {
+				t.Fatalf("Reset cleared the latch to %v; Close promised a later use fails loudly", got)
+			}
+			/* A revived context accepts more input and finalises it, so drive
+			 * both halves rather than trusting the latched error alone. The
+			 * digest must be zero, not merely different: a revived keyed type
+			 * would return a correct-looking MAC under an all-zero key. */
+			_, _ = h.Write([]byte(katMessage))
+			sum := h.Sum(nil)
+			if len(sum) != h.Size() {
+				t.Fatalf("Sum returned %d bytes, want %d", len(sum), h.Size())
+			}
+			for i, b := range sum {
+				if b != 0 {
+					t.Fatalf("Sum after Close and Reset returned a usable digest (byte %d is %#x), so the context was revived", i, b)
+				}
+			}
+		})
+	}
+}
+
 // TestCloseZeroesTheOwnedKey covers the last unzeroed key copy in this
 // package.
 //
