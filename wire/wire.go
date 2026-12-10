@@ -349,9 +349,16 @@ func SplitNameTail(b []byte) (body, name []byte, err error) {
 		return nil, nil, fmt.Errorf("name tail claims %d bytes of a %d byte packet: %w",
 			n, len(b), ErrSize)
 	}
+	end := len(b) - 1 - n
 	name = make([]byte, n)
-	copy(name, b[len(b)-1-n:len(b)-1])
-	return b[:len(b)-1-n], name, nil
+	copy(name, b[end:len(b)-1])
+	// Capped at its own length, as every parsed field is. body's cap would
+	// otherwise run over the name bytes and the length byte:
+	// device/receive.go assigns it to elem.packet and passes it downstream, so
+	// an append to that would overwrite the name the peer's chaining key was
+	// derived from. Nothing appends to it today, which is what makes the cap
+	// the cheap half of the fix.
+	return b[:end:end], name, nil
 }
 
 // AppendResponse encodes m onto dst and returns the extended slice.

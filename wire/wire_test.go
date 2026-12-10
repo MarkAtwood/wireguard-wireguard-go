@@ -599,6 +599,124 @@ func TestCookieReplyRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSplitNameTail covers the package's hostile-input boundary.
+//
+// SplitNameTail reads a length byte off the end of a raw datagram and reslices
+// the packet on it. device/receive.go reaches it for every inbound handshake
+// datagram before CheckMAC1 and before the rate limiter, so every quantity it
+// reads is chosen by an unauthenticated sender. It had no test anywhere in the
+// tree: deadcode -test reported it unreachable from any test binary, and every
+// device test feeds it packets built by AppendNameTail, so only the
+// well-formed path was ever driven.
+//
+// The packets below are written out by hand, byte by byte, with the length
+// byte counted by hand too. Round-tripping AppendNameTail into SplitNameTail
+// would make the encoder the decoder's oracle and would only ever produce
+// well-formed input, which is the gap this closes.
+func TestSplitNameTail(t *testing.T) {
+	// body, then the name, then the name's length. 4 + 6 + 1 = 11 bytes.
+	wellFormed := []byte{0xDE, 0xAD, 0xBE, 0xEF, ':', 'a', ':', 'b', ':', 'c', 6}
+
+	t.Run("a well-formed tail", func(t *testing.T) {
+		body, name, err := SplitNameTail(wellFormed)
+		if err != nil {
+			t.Fatalf("SplitNameTail: %v", err)
+		}
+		if want := []byte{0xDE, 0xAD, 0xBE, 0xEF}; !bytes.Equal(body, want) {
+			t.Errorf("body = %x, want %x", body, want)
+		}
+		if want := []byte(":a:b:c"); !bytes.Equal(name, want) {
+			t.Errorf("name = %q, want %q", name, want)
+		}
+	})
+
+	t.Run("the name is copied, not aliased", func(t *testing.T) {
+		// The packet buffer is recycled for the next datagram while the name
+		// is still needed to seed the handshake.
+		packet := append([]byte(nil), wellFormed...)
+		_, name, err := SplitNameTail(packet)
+		if err != nil {
+			t.Fatalf("SplitNameTail: %v", err)
+		}
+		for i := range packet {
+			packet[i] = 0xFF
+		}
+		if want := []byte(":a:b:c"); !bytes.Equal(name, want) {
+			t.Errorf("name = %q after the packet was overwritten, want %q", name, want)
+		}
+	})
+
+	t.Run("body cannot bleed into the name", func(t *testing.T) {
+		// The same property TestParsedFieldsCannotBleedIntoEachOther asserts
+		// for the parsed fields. device/receive.go passes body downstream as
+		// elem.packet, and an append to it must not reach the name bytes the
+		// chaining key was derived from.
+		body, _, err := SplitNameTail(wellFormed)
+		if err != nil {
+			t.Fatalf("SplitNameTail: %v", err)
+		}
+		if got, want := cap(body), len(body); got != want {
+			t.Errorf("body cap = %d, want %d so an append cannot overwrite the name", got, want)
+		}
+	})
+
+	t.Run("the shortest accepted packet", func(t *testing.T) {
+		// len(b) == n+2 exactly: a one byte body, a one byte name. The
+		// boundary the length check is written against.
+		body, name, err := SplitNameTail([]byte{0x7F, 'X', 1})
+		if err != nil {
+			t.Fatalf("SplitNameTail at len == n+2: %v", err)
+		}
+		if want := []byte{0x7F}; !bytes.Equal(body, want) {
+			t.Errorf("body = %x, want %x", body, want)
+		}
+		if want := []byte("X"); !bytes.Equal(name, want) {
+			t.Errorf("name = %q, want %q", name, want)
+		}
+	})
+
+	// A 120 byte packet whose last byte claims 97, one over the cap. Long
+	// enough that len(b) >= n+2 holds, so the over-the-cap clause is the only
+	// one that can reject it.
+	overCap := make([]byte, 120)
+	overCap[len(overCap)-1] = MaxNameSize + 1
+
+	// 300 bytes with a 0xff length byte: 255 is over the cap but well within
+	// the packet, so again only the cap clause applies.
+	maxByte := make([]byte, 300)
+	maxByte[len(maxByte)-1] = 0xff
+
+	for _, tt := range []struct {
+		name string
+		in   []byte
+	}{
+		{"empty packet", []byte{}},
+		{"nil packet", nil},
+		// n == 0: no name, but the length byte says a name is present.
+		{"a zero length byte", []byte{0xDE, 0xAD, 0x00}},
+		{"a packet that is only a zero length byte", []byte{0x00}},
+		{"one over the name cap", overCap},
+		{"the largest length byte", maxByte},
+		// len(b) < n+2: the name claimed does not fit beside a body.
+		{"a name longer than the packet", []byte{':', 'a', ':', 'b', ':', 'c', 32}},
+		// len(b) == n+1: one byte short of the boundary above, so there is
+		// room for the name and the length byte but none for a body.
+		{"no room for a body", []byte{'X', 1}},
+		{"a length byte and nothing else", []byte{4}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body, name, err := SplitNameTail(tt.in)
+			if !errors.Is(err, ErrSize) {
+				t.Fatalf("SplitNameTail(%x) error = %v, want %v", tt.in, err, ErrSize)
+			}
+			if body != nil || name != nil {
+				t.Errorf("SplitNameTail(%x) returned body %x and name %x alongside an error",
+					tt.in, body, name)
+			}
+		})
+	}
+}
+
 // TestGoldenVerifierRuns runs the golden-file verifier as part of the suite.
 //
 // Without this the second implementation is consulted only when a human
