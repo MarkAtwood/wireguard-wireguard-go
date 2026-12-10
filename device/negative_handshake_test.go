@@ -483,7 +483,7 @@ func TestTamperedResponseEmptyIsRefused(t *testing.T) {
 	peerOfInitiator.Start()
 	peerOfResponder.Start()
 
-	initiation, err := initiator.CreateMessageInitiation(peerOfInitiator)
+	initiation, _, _, err := initiator.CreateMessageInitiation(peerOfInitiator)
 	if err != nil {
 		t.Fatalf("CreateMessageInitiation: %v", err)
 	}
@@ -506,7 +506,7 @@ func TestTamperedResponseEmptyIsRefused(t *testing.T) {
 	if responder.ConsumeMessageInitiation(recvSuite, decoded) == nil {
 		t.Fatal("the responder rejected a genuine initiation")
 	}
-	response, err := responder.CreateMessageResponse(peerOfResponder)
+	response, _, _, err := responder.CreateMessageResponse(peerOfResponder)
 	if err != nil {
 		t.Fatalf("CreateMessageResponse: %v", err)
 	}

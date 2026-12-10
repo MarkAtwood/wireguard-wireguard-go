@@ -118,16 +118,25 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
 
-	msg, err := peer.device.CreateMessageInitiation(peer)
+	/* The suite and layout come OUT of CreateMessageInitiation, under the lock
+	 * that built the message, rather than being read back afterwards.
+	 *
+	 * Reading them back was a second acquisition, and a RoutineHandshake
+	 * worker processing an inbound initiation from the SAME peer calls
+	 * setSuite in the gap -- which is precisely what a migration does, the
+	 * remote initiating in suite A while we initiate in suite B. Where the
+	 * field geometries differ the encode fails and the handshake is merely
+	 * lost; where they agree, as they do for two P-256 suites differing only
+	 * in AEAD, the encode SUCCEEDS and the message goes out MACed under A's
+	 * cookie key, carrying A's name, with B's transcript and chaining key.
+	 * Neither peer can authenticate it and both believe they sent something
+	 * well formed (WOLFGUARD-AGILITY-ru33.25). */
+	msg, s, layout, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to create initiation message: %v", peer, err)
 		return err
 	}
 
-	/* The suite and layout come from the handshake, which CreateMessageInitiation
-	 * has just set, rather than from the peer again: a concurrent SetSuite must
-	 * not encode this message under a layout the message was not built for. */
-	s, layout := peer.handshake.suiteInForce()
 	packet, err := layout.AppendInitiation(make([]byte, 0, layout.InitiationSize()), msg)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to encode initiation message: %v", peer, err)
@@ -170,15 +179,16 @@ func (peer *Peer) SendHandshakeResponse() error {
 
 	peer.device.log.Verbosef("%v - Sending handshake response", peer)
 
-	response, err := peer.device.CreateMessageResponse(peer)
+	/* The responder answers in the suite the initiation arrived in, which the
+	 * handshake carries; the peer's configured suite can differ mid-migration.
+	 * Returned from CreateMessageResponse under the lock that built the
+	 * message, not re-read afterwards; see SendHandshakeInitiation. */
+	response, s, layout, err := peer.device.CreateMessageResponse(peer)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to create response message: %v", peer, err)
 		return err
 	}
 
-	/* The responder answers in the suite the initiation arrived in, which the
-	 * handshake carries; the peer's configured suite can differ mid-migration. */
-	s, layout := peer.handshake.suiteInForce()
 	packet, err := layout.AppendResponse(make([]byte, 0, layout.ResponseSize()), response)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to encode response message: %v", peer, err)

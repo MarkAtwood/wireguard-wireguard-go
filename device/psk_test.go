@@ -95,7 +95,7 @@ func pskHandshakeSucceeds(t *testing.T, initiatorPSK, responderPSK *NoisePreshar
 			"cannot cause, so something else about the pair is wrong")
 	}
 
-	msg2, err := responder.CreateMessageResponse(consumed)
+	msg2, _, _, err := responder.CreateMessageResponse(consumed)
 	if err != nil {
 		/* The responder mixes the key while building the response, so a
 		 * disagreement cannot show up here either: it only bites when the

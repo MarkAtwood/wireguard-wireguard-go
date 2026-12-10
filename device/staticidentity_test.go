@@ -168,7 +168,7 @@ func TestPeerBeforeAPrivateKeyHasNoSharedSecret(t *testing.T) {
 	}
 
 	// The handshake refuses rather than deriving keys from nothing.
-	if _, err := device.CreateMessageInitiation(peer); !errors.Is(err, errInvalidPublicKey) {
+	if _, _, _, err := device.CreateMessageInitiation(peer); !errors.Is(err, errInvalidPublicKey) {
 		t.Errorf("CreateMessageInitiation error = %v, want %v", err, errInvalidPublicKey)
 	}
 }

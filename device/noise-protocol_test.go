@@ -213,7 +213,7 @@ func TestConsumeInitiationNamesItsRefusalsAndReleasesTheLock(t *testing.T) {
 		peerOfInitiator.Start()
 		peerOfResponder.Start()
 
-		initiation, err := initiator.CreateMessageInitiation(peerOfInitiator)
+		initiation, _, _, err := initiator.CreateMessageInitiation(peerOfInitiator)
 		if err != nil {
 			t.Fatalf("CreateMessageInitiation: %v", err)
 		}
@@ -490,7 +490,7 @@ func TestResponseRefusalsAreClassified(t *testing.T) {
 		}
 		peer.Start()
 
-		msg1, err := dev.CreateMessageInitiation(peer)
+		msg1, _, _, err := dev.CreateMessageInitiation(peer)
 		if err != nil {
 			t.Fatalf("creating an initiation: %v", err)
 		}

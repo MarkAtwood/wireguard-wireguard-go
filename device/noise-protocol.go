@@ -343,7 +343,17 @@ func init() {
 // They were unreachable while every length was a constant; now a length
 // mismatch between a suite and its layout surfaces here, and a derivation that
 // silently failed would leave a zero key.
-func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, error) {
+//
+// The suite and layout are returned rather than left to be re-read. The caller
+// has to encode and MAC the message under the suite it was BUILT under, and
+// re-reading handshake.suite after this returns is a second lock acquisition:
+// an inbound initiation from the same peer calls setSuite in the gap, which is
+// exactly what a migration does. Two suites whose field geometries agree --
+// P-256 with AES-GCM-256 and P-256 with ChaCha20-Poly1305, both a 32 byte key
+// and a 16 byte tag -- would encode without error and go out MACed under one
+// suite's cookie key with the other's transcript, which cannot authenticate
+// (WOLFGUARD-AGILITY-ru33.25).
+func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *suite.Suite, wire.Layout, error) {
 	device.staticIdentity.RLock()
 	defer device.staticIdentity.RUnlock()
 
@@ -357,29 +367,29 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	 * suite is installed so a failure leaves the handshake untouched. */
 	initial, err := peer.initialState(peerSuite)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	if err := handshake.setSuite(peerSuite); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	if err := handshake.beginTranscript(initial); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	// create ephemeral key
 	kex := peerSuite.KEX
 	handshake.localEphemeral, err = newPrivateKey(kex)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	if err := handshake.mixHash(handshake.remoteStatic.Bytes()); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	ephemeral, err := handshake.localEphemeral.publicKey(kex)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	msg := MessageInitiation{
 		Type:      MessageInitiationType,
@@ -389,16 +399,16 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	}
 
 	if err := handshake.mixKey(msg.Ephemeral); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	if err := handshake.mixHash(msg.Ephemeral); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	// encrypt static key
 	ss, err := handshake.localEphemeral.sharedSecret(kex, handshake.remoteStatic)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	/* The raw Diffie-Hellman output, on GC-recyclable heap until it is
 	 * overwritten. Every other secret in this function is zeroed and the pair
@@ -414,20 +424,20 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 		handshake.chainKey,
 		ss,
 	); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	msg.Static, err = aeadSeal(peerSuite, key, device.staticIdentity.publicKey.Bytes(), handshake.hash)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	if err := handshake.mixHash(msg.Static); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	// encrypt timestamp
 	if isZero(handshake.precomputedStaticStatic) {
-		return nil, errInvalidPublicKey
+		return nil, nil, wire.Layout{}, errInvalidPublicKey
 	}
 	if err := KDF2(
 		peerSuite.NewHMAC,
@@ -436,27 +446,30 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 		handshake.chainKey,
 		handshake.precomputedStaticStatic,
 	); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	timestamp := tai64n.Now()
 	msg.Timestamp, err = aeadSeal(peerSuite, key, timestamp[:], handshake.hash)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	// assign index
 	device.indexTable.Delete(handshake.localIndex)
 	msg.Sender, err = device.indexTable.NewIndexForHandshake(peer, handshake)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	handshake.localIndex = msg.Sender
 
 	if err := handshake.mixHash(msg.Timestamp); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	handshake.state = handshakeInitiationCreated
-	return &msg, nil
+	/* Under the lock that built it. The caller encodes and MACs with exactly
+	 * these, so nothing it does can be framed under a suite a concurrent
+	 * setSuite installed afterwards. */
+	return &msg, handshake.suite, handshake.layout, nil
 }
 
 // errRejected marks a refusal the PACKET caused: a field of the wrong length,
@@ -687,13 +700,20 @@ func (device *Device) consumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	return peer, nil
 }
 
-func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error) {
+// CreateMessageResponse builds the response to a consumed initiation, and
+// returns the suite and layout it was built under.
+//
+// The framing is returned for the same reason CreateMessageInitiation returns
+// it: the caller must encode and MAC under the suite the message was built
+// under, and re-reading handshake.suite afterwards is a second acquisition a
+// concurrent inbound initiation can land in (WOLFGUARD-AGILITY-ru33.25).
+func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, *suite.Suite, wire.Layout, error) {
 	handshake := &peer.handshake
 	handshake.mutex.Lock()
 	defer handshake.mutex.Unlock()
 
 	if handshake.state != handshakeInitiationConsumed {
-		return nil, errors.New("handshake initiation must be consumed first")
+		return nil, nil, wire.Layout{}, errors.New("handshake initiation must be consumed first")
 	}
 
 	// assign index
@@ -702,7 +722,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	device.indexTable.Delete(handshake.localIndex)
 	handshake.localIndex, err = device.indexTable.NewIndexForHandshake(peer, handshake)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	/* The suite comes from the handshake, not from the peer. The handshake is
@@ -712,7 +732,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	 * derive a transcript the initiator cannot reproduce. */
 	peerSuite := handshake.suite
 	if peerSuite == nil {
-		return nil, errNoSuite
+		return nil, nil, wire.Layout{}, errNoSuite
 	}
 
 	var msg MessageResponse
@@ -727,23 +747,23 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	kex := peerSuite.KEX
 	handshake.localEphemeral, err = newPrivateKey(kex)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	respEphemeral, err := handshake.localEphemeral.publicKey(kex)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	msg.Ephemeral = bytes.Clone(respEphemeral.Bytes())
 	if err := handshake.mixHash(msg.Ephemeral); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	if err := handshake.mixKey(msg.Ephemeral); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	ss, err := handshake.localEphemeral.sharedSecret(kex, handshake.remoteEphemeral)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	err = handshake.mixKey(ss)
 	/* Zeroed before the variable is reused, not with a defer: the second
@@ -751,15 +771,15 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	 * and unzeroed, with the deferred call clearing only the second. */
 	setZero(ss)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	ss, err = handshake.localEphemeral.sharedSecret(kex, handshake.remoteStatic)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 	defer setZero(ss)
 	if err := handshake.mixKey(ss); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	// add preshared key
@@ -781,25 +801,26 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 		handshake.chainKey,
 		handshake.presharedKey[:],
 	); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	if err := handshake.mixHash(tau); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	msg.Empty, err = aeadSeal(peerSuite, key, nil, handshake.hash)
 	if err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	if err := handshake.mixHash(msg.Empty); err != nil {
-		return nil, err
+		return nil, nil, wire.Layout{}, err
 	}
 
 	handshake.state = handshakeResponseCreated
 
-	return &msg, nil
+	/* Under the lock that built it; see CreateMessageInitiation. */
+	return &msg, handshake.suite, handshake.layout, nil
 }
 
 // ConsumeMessageResponse validates a response received under suite s.

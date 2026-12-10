@@ -28,7 +28,7 @@ const otherIdentifier = "WolfGuard test fleet two"
 func initiateOnce(t *testing.T, initiator, responder *Device, peerOfResponder *Peer) *Peer {
 	t.Helper()
 
-	msg, err := initiator.CreateMessageInitiation(peerOfResponder)
+	msg, _, _, err := initiator.CreateMessageInitiation(peerOfResponder)
 	if err != nil {
 		t.Fatalf("CreateMessageInitiation: %v", err)
 	}

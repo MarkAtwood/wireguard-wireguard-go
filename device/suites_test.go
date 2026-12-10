@@ -781,7 +781,7 @@ func TestResponseResolutionChecksTheResolvedSuitesLength(t *testing.T) {
 		t.Fatalf("NewPeer: %v", err)
 	}
 	peer.Start()
-	if _, err := device.CreateMessageInitiation(peer); err != nil {
+	if _, _, _, err := device.CreateMessageInitiation(peer); err != nil {
 		t.Fatalf("CreateMessageInitiation: %v", err)
 	}
 	peer.handshake.mutex.RLock()

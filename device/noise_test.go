@@ -93,7 +93,7 @@ func TestNoiseHandshake(t *testing.T) {
 
 	t.Log("exchange initiation message")
 
-	msg1, err := dev1.CreateMessageInitiation(peer2)
+	msg1, sendSuite, sendLayout, err := dev1.CreateMessageInitiation(peer2)
 	assertNil(t, err)
 
 	/* The initiation goes over the wire and comes back off it, resolved the way
@@ -101,7 +101,6 @@ func TestNoiseHandshake(t *testing.T) {
 	 * anything about it is authenticated. Handing the in-memory message
 	 * straight to the responder would skip the encoding, which is where a
 	 * field whose length does not match its suite would be caught. */
-	sendSuite, sendLayout := peer2.handshake.suiteInForce()
 	packet, err := sendLayout.AppendInitiation(nil, msg1)
 	assertNil(t, err)
 	packet = withWireName(t, sendSuite, packet)
@@ -134,10 +133,8 @@ func TestNoiseHandshake(t *testing.T) {
 
 	t.Log("exchange response message")
 
-	msg2, err := dev2.CreateMessageResponse(peer1)
+	msg2, _, respLayout, err := dev2.CreateMessageResponse(peer1)
 	assertNil(t, err)
-
-	_, respLayout := peer1.handshake.suiteInForce()
 	respPacket, err := respLayout.AppendResponse(nil, msg2)
 	assertNil(t, err)
 

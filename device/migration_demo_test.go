@@ -136,11 +136,10 @@ func exchange(t *testing.T, initiator, responder *Device, peerOfResponder, peerO
 
 	// --- initiation, initiator to responder ---
 
-	msg1, err := initiator.CreateMessageInitiation(peerOfResponder)
+	msg1, sendSuite, sendLayout, err := initiator.CreateMessageInitiation(peerOfResponder)
 	if err != nil {
 		t.Fatalf("CreateMessageInitiation: %v", err)
 	}
-	sendSuite, sendLayout := peerOfResponder.handshake.suiteInForce()
 	packet, err := sendLayout.AppendInitiation(nil, msg1)
 	if err != nil {
 		t.Fatalf("AppendInitiation: %v", err)
@@ -192,11 +191,10 @@ func exchange(t *testing.T, initiator, responder *Device, peerOfResponder, peerO
 
 	// --- response, responder to initiator ---
 
-	msg2, err := responder.CreateMessageResponse(consumed)
+	msg2, respSuite, respLayout, err := responder.CreateMessageResponse(consumed)
 	if err != nil {
 		t.Fatalf("CreateMessageResponse: %v", err)
 	}
-	respSuite, respLayout := consumed.handshake.suiteInForce()
 	if respSuite != recvSuite {
 		t.Fatal("the responder answered in a different suite than it was asked in")
 	}
