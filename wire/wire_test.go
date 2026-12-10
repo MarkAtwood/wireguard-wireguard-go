@@ -196,11 +196,23 @@ func TestParseRecoversTheGoldenMessage(t *testing.T) {
 			t.Errorf("header = %d/%#x/%#x, want %d/%#x/%#x",
 				m.Type, m.Sender, m.Receiver, want.Type, want.Sender, want.Receiver)
 		}
-		if !bytes.Equal(m.Ephemeral, want.Ephemeral) {
-			t.Errorf("ephemeral = %x, want %x", m.Ephemeral, want.Ephemeral)
-		}
-		if !bytes.Equal(m.Empty, want.Empty) {
-			t.Errorf("empty = %x, want %x", m.Empty, want.Empty)
+		// mac1 and mac2 included, as in the initiation subtest. They are the
+		// pair a transposition in ParseResponse's field order would swap
+		// without changing the total length, and nothing else covers the
+		// parse side: TestMACOffsetsLocateTheMACs indexes the raw golden
+		// bytes without parsing, and the golden comparison covers encoding.
+		for _, f := range []struct {
+			name      string
+			got, want []byte
+		}{
+			{"ephemeral", m.Ephemeral, want.Ephemeral},
+			{"empty", m.Empty, want.Empty},
+			{"mac1", m.MAC1, want.MAC1},
+			{"mac2", m.MAC2, want.MAC2},
+		} {
+			if !bytes.Equal(f.got, f.want) {
+				t.Errorf("%s = %x, want %x", f.name, f.got, f.want)
+			}
 		}
 	})
 }
