@@ -32,7 +32,10 @@
 // Rewrite with, deliberately and only once the reason the format moved is
 // understood, because rewriting moves the oracle:
 //
-//	cd wire && go run ./internal/gengolden -write
+//	go run ./wire/internal/gengolden -write
+//
+// Either invocation works from any directory: the golden file is located from
+// this command's own source path, not from the current one.
 package main
 
 import (
@@ -40,10 +43,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"golang.zx2c4.com/wireguard/device"
 )
@@ -87,9 +92,35 @@ type messageResponse struct {
 	MAC2      [macLen]byte
 }
 
-// goldenPath is relative to the wire package directory, which is where
-// go:generate runs this command.
-const goldenPath = "testdata/golden_wire.json"
+// goldenPath locates the golden file from this command's own source, not from
+// the current directory.
+//
+// It was the bare relative path "testdata/golden_wire.json", which holds for
+// go:generate and for the wire package's own test, both of which run with CWD
+// == wire/. It does not hold for the obvious hand invocation from the repo
+// root: verify mode could not find the file there, and -write would have
+// created a SECOND oracle at the repo root while the real one under
+// wire/testdata stayed untouched, leaving a stray committed-looking oracle in
+// the wrong place and a test that still failed.
+//
+// runtime.Caller reports the path recorded at build time, so a -trimpath build
+// or a binary carried away from its source does not have it. Those are
+// reported rather than quietly falling back to a relative path, since the
+// fallback is how the oracle ends up somewhere else again.
+func goldenPath() (string, error) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return "", errors.New("the build does not record this command's source path")
+	}
+	if !filepath.IsAbs(file) {
+		return "", fmt.Errorf("this command's source path is %q rather than absolute, so the wire package directory cannot be located (a -trimpath build?)", file)
+	}
+	wireDir := filepath.Join(filepath.Dir(file), "..", "..")
+	if _, err := os.Stat(wireDir); err != nil {
+		return "", fmt.Errorf("no wire package directory at %s, so this binary is not beside its source: %w", wireDir, err)
+	}
+	return filepath.Join(wireDir, "testdata", "golden_wire.json"), nil
+}
 
 // golden is the on-disk shape. Sizes are recorded beside the bytes so a
 // reviewer reading a diff sees a layout change without counting hex digits.
@@ -166,6 +197,12 @@ func main() {
 	write := flag.Bool("write", false, "rewrite the golden file instead of verifying it")
 	flag.Parse()
 
+	path, err := goldenPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gengolden: locating the golden file: %v\n", err)
+		os.Exit(1)
+	}
+
 	got, err := capture()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gengolden: marshalling the frozen wire format: %v\n", err)
@@ -180,38 +217,45 @@ func main() {
 	encoded = append(encoded, '\n')
 
 	if *write {
-		if err := os.MkdirAll(filepath.Dir(goldenPath), 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "gengolden: creating %s: %v\n", filepath.Dir(goldenPath), err)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "gengolden: creating %s: %v\n", filepath.Dir(path), err)
 			os.Exit(1)
 		}
-		if err := os.WriteFile(goldenPath, encoded, 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "gengolden: writing %s: %v\n", goldenPath, err)
+		if err := os.WriteFile(path, encoded, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "gengolden: writing %s: %v\n", path, err)
 			os.Exit(1)
 		}
 		fmt.Printf("gengolden: wrote %s (initiation %d, response %d bytes)\n",
-			goldenPath, got.Initiation.Size, got.Response.Size)
+			path, got.Initiation.Size, got.Response.Size)
 		return
 	}
 
-	onDisk, err := os.ReadFile(goldenPath)
+	onDisk, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gengolden: reading %s: %v\nRun with -write to create it.\n", goldenPath, err)
+		// Deliberately not "run -write to create it": the file is committed,
+		// so it is missing because it was removed, and -write would record
+		// what THIS build produces rather than what deployed peers speak.
+		fmt.Fprintf(os.Stderr,
+			"gengolden: reading %s: %v\n"+
+				"The oracle is missing from the tree. Restore it from git.\n"+
+				"Establish why it is gone before running -write: rewriting moves the oracle.\n",
+			path, err)
 		os.Exit(1)
 	}
 	// Compare the recorded messages, not the serialized file: the note is prose
 	// about the oracle, so editing it must not read as the wire format moving.
 	var recorded golden
 	if err := json.Unmarshal(onDisk, &recorded); err != nil {
-		fmt.Fprintf(os.Stderr, "gengolden: parsing %s: %v\n", goldenPath, err)
+		fmt.Fprintf(os.Stderr, "gengolden: parsing %s: %v\n", path, err)
 		os.Exit(1)
 	}
 	if recorded.Initiation != got.Initiation || recorded.Response != got.Response {
 		fmt.Fprintf(os.Stderr,
 			"gengolden: %s does not match the frozen deployed layout.\n"+
 				"The wire format moved. Establish why before running -write: rewriting moves the oracle.\n",
-			goldenPath)
+			path)
 		os.Exit(1)
 	}
 	fmt.Printf("gengolden: %s matches the frozen deployed layout (initiation %d, response %d bytes)\n",
-		goldenPath, got.Initiation.Size, got.Response.Size)
+		path, got.Initiation.Size, got.Response.Size)
 }
