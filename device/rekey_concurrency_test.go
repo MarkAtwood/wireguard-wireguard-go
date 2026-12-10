@@ -7,6 +7,7 @@ package device
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -79,13 +80,29 @@ func TestRekeyUnderHandshakeLoad(t *testing.T) {
 		MAC2:      make([]byte, layout.MACSize),
 	}
 
-	// The index is handshake state, so the test reads it the way the rest of
-	// the package does rather than racing on it itself.
-	receiver := func() uint32 {
+	// The index and the state are handshake state, so the test reads them the
+	// way the rest of the package does rather than racing on them itself, and
+	// reads both under one acquisition so they describe the same instant.
+	receiver := func() (uint32, handshakeState) {
 		peer.handshake.mutex.RLock()
 		defer peer.handshake.mutex.RUnlock()
-		return peer.handshake.localIndex
+		return peer.handshake.localIndex, peer.handshake.state
 	}
+
+	/* Counted, because the pass used to mean only that wg.Wait() returned.
+	 *
+	 * Both errors were discarded. If CreateMessageInitiation always failed,
+	 * receiver() would stay 0 and the consumer would return at its first
+	 * statement on every iteration; if the consume bailed at its state or
+	 * suite check it would never reach the Diffie-Hellman. Either way the test
+	 * passed green while the contended path it exists to hold was never
+	 * entered, and nothing but the comments said otherwise
+	 * (WOLFGUARD-AGILITY-ru33.66). */
+	var (
+		initiations atomic.Int64
+		consumes    atomic.Int64
+		pastState   atomic.Int64
+	)
 
 	deadline := time.Now().Add(rekeyRaceDuration)
 	var wg sync.WaitGroup
@@ -109,16 +126,34 @@ func TestRekeyUnderHandshakeLoad(t *testing.T) {
 	})
 	run(func() {
 		// Keeps the handshake in handshakeInitiationCreated, which is what
-		// makes the consumer below reach the identity lock.
-		device.CreateMessageInitiation(peer)
+		// gets the consumer below past its state check.
+		if _, _, _, err := device.CreateMessageInitiation(peer); err == nil {
+			initiations.Add(1)
+		}
 	})
 	run(func() {
-		r := receiver()
+		r, state := receiver()
 		if r == 0 {
 			return
 		}
 		response.Receiver = r
-		device.ConsumeMessageResponse(s, response)
+		consumes.Add(1)
+		/* The unexported form, for the error. A random ephemeral cannot
+		 * authenticate, so the only acceptable outcome is a refusal; success
+		 * would mean the transcript check had stopped working. */
+		if _, err := device.consumeMessageResponse(s, response); err == nil {
+			t.Error("a response with a random ephemeral authenticated")
+			return
+		}
+		/* A proxy for having got past the state check and into the key
+		 * exchange, not a proof of it: the state is read a moment before the
+		 * consume reads it, so another goroutine can change it in between.
+		 * That makes the count approximate, which is enough for an assertion
+		 * that it is not zero -- the failure this guards against is the loop
+		 * degrading to an early return on EVERY iteration. */
+		if state == handshakeInitiationCreated {
+			pastState.Add(1)
+		}
 	})
 	run(func() {
 		peer.ExpireCurrentKeypairs()
@@ -132,4 +167,21 @@ func TestRekeyUnderHandshakeLoad(t *testing.T) {
 	 * every goroutine and the lock each one is waiting on, which names the
 	 * cycle outright. */
 	wg.Wait()
+
+	for _, c := range []struct {
+		name string
+		n    int64
+		why  string
+	}{
+		{"initiations created", initiations.Load(),
+			"the handshake never reached handshakeInitiationCreated, so the consumer returned at its first statement every time"},
+		{"responses consumed", consumes.Load(),
+			"the receiver index stayed zero, so ConsumeMessageResponse was never called and its lock pair never contended"},
+		{"consumes entered with the handshake in flight", pastState.Load(),
+			"every consume bailed at its state check, so it never held the handshake and the identity together"},
+	} {
+		if c.n == 0 {
+			t.Errorf("%s = 0: %s", c.name, c.why)
+		}
+	}
 }
