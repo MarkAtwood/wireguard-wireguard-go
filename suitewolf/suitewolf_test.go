@@ -947,3 +947,80 @@ func TestHashSumContracts(t *testing.T) {
 		}
 	})
 }
+
+// TestP256RejectsBadPeerPoints covers validation of a peer's public key, for
+// both backends registered under the public name "P-256".
+//
+// The point arrives off the wire and, on the responder, is multiplied by the
+// device's STATIC private key before anything in the packet is
+// authenticated, mac1 being keyed on the responder's public key, which is not
+// secret. So an unvalidated point here is the precondition for an
+// invalid-curve attack on the long-term key.
+//
+// wolfCrypt's import only checks the point under WOLFSSL_VALIDATE_ECC_IMPORT,
+// which this build does not define, so suitewolf validates explicitly;
+// suitestd goes through crypto/ecdh's NewPublicKey, which always has. The two
+// register under one name, so they have to agree, and nothing pinned either
+// before this.
+func TestP256RejectsBadPeerPoints(t *testing.T) {
+	priv, pub, err := P256{}.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if len(pub) != p256PublicKeySize || pub[0] != 0x04 {
+		t.Fatalf("unexpected public key encoding: %d bytes starting %#02x", len(pub), pub[0])
+	}
+
+	// X9.63 uncompressed is 0x04 || X || Y, so flipping a bit in Y almost
+	// certainly leaves the curve.
+	offCurve := bytes.Clone(pub)
+	offCurve[len(offCurve)-1] ^= 0x01
+
+	identity := make([]byte, p256PublicKeySize)
+	identity[0] = 0x04 // the point at infinity, X and Y both zero
+
+	// A point whose coordinates are the field prime, which is not a residue
+	// on the curve and is also not a canonical coordinate.
+	outOfField := bytes.Clone(pub)
+	for i := 1; i < len(outOfField); i++ {
+		outOfField[i] = 0xFF
+	}
+
+	for _, tt := range []struct {
+		name string
+		peer []byte
+	}{
+		{name: "a point off the curve", peer: offCurve},
+		{name: "the point at infinity", peer: identity},
+		{name: "coordinates outside the field", peer: outOfField},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := (P256{}).SharedSecret(priv, tt.peer); err == nil {
+				t.Error("suitewolf accepted it")
+			}
+			if _, err := suitestd.P256KEX().SharedSecret(priv, tt.peer); err == nil {
+				t.Error("suitestd accepted it")
+			}
+		})
+	}
+
+	t.Run("a genuine point is still accepted by both", func(t *testing.T) {
+		// The validation must not reject valid peers, and the two backends
+		// must agree on the secret as well as on the refusals.
+		otherPriv, otherPub, err := P256{}.GenerateKey()
+		if err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+		mine, err := (P256{}).SharedSecret(priv, otherPub)
+		if err != nil {
+			t.Fatalf("suitewolf refused a genuine point: %v", err)
+		}
+		theirs, err := suitestd.P256KEX().SharedSecret(otherPriv, pub)
+		if err != nil {
+			t.Fatalf("suitestd refused a genuine point: %v", err)
+		}
+		if !bytes.Equal(mine, theirs) {
+			t.Fatalf("the two backends disagree on the shared secret: %x vs %x", mine, theirs)
+		}
+	})
+}

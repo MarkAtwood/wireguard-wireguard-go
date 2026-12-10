@@ -121,6 +121,10 @@ type acceptedSuite struct {
 // an already-accepted suite produces messages of the same length.
 var errSuiteLengthCollision = errors.New("another accepted suite has the same message length")
 
+// errFrozenIdentifier reports an attempt to give a per-peer identifier to a
+// suite whose identifier is fixed by the protocol.
+var errFrozenIdentifier = errors.New("the suite's identifier is fixed by the protocol")
+
 // StockHandshakeName is stock WireGuard's construction string. It is the second
 // and last suite permitted to omit its name on the wire.
 const StockHandshakeName = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
@@ -787,7 +791,14 @@ func (peer *Peer) initialState(s *suite.Suite) (initialstate.State, error) {
 	identifier := peer.identifier
 	peer.suiteMu.RUnlock()
 
-	if len(identifier) == 0 {
+	/* A frozen identifier wins over a per-peer one, which is the same rule
+	 * the device-level path applies when it re-derives the accept set. Stock
+	 * WireGuard's identifier is fixed by the protocol, so deriving its
+	 * opening state under anything else quietly ends its ability to talk to
+	 * stock WireGuard while every other suite keeps working. SetIdentifier
+	 * refuses to set one against such a suite, but a peer can be given an
+	 * identifier before it is pinned, so the authoritative check is here. */
+	if len(identifier) == 0 || s.IdentifierIsFrozen() {
 		return s.State, nil
 	}
 	st, err := initialstate.Derive(s.NewHash, s.Name(), identifier)
@@ -818,6 +829,15 @@ func (peer *Peer) SetIdentifier(identifier []byte) error {
 	s, _ := peer.suiteFor()
 	if s == nil {
 		return fmt.Errorf("peer %v: %w", peer, errNoSuite)
+	}
+	/* Refused rather than silently ignored, so the mistake surfaces where it
+	 * is made. A suite whose identifier is frozen has it fixed by the
+	 * protocol -- stock WireGuard is the only one -- and initialState would
+	 * discard this value anyway, which would leave a configuration that
+	 * reports an identifier the device does not use. */
+	if s.IdentifierIsFrozen() {
+		return fmt.Errorf("peer %v uses %q, whose identifier is fixed by the protocol: %w",
+			peer, s.Name(), errFrozenIdentifier)
 	}
 	if _, err := initialstate.Derive(s.NewHash, s.Name(), owned); err != nil {
 		return fmt.Errorf("peer %v: %q is not a usable identifier: %w", peer, identifier, err)

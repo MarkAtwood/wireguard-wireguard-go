@@ -2,6 +2,7 @@ package device
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -255,4 +256,111 @@ func TestAnX25519IdentityDropsTheP256Suite(t *testing.T) {
 	if _, ok := device.acceptedSuite(StockHandshakeName); !ok {
 		t.Fatal("the stock suite did not survive, so the check above proves nothing")
 	}
+}
+
+// TestFrozenIdentifierSurvivesAPerPeerIdentifier covers the one suite whose
+// identifier is fixed by the protocol.
+//
+// Stock WireGuard's identifier is as much a part of its handshake as its name,
+// so deriving its opening state under a local value quietly ends its ability
+// to talk to stock WireGuard while every other suite keeps working. The
+// device-level path skips frozen suites when it re-derives the accept set; the
+// per-peer path honoured nothing.
+func TestFrozenIdentifierSurvivesAPerPeerIdentifier(t *testing.T) {
+	// An X25519-keyed device whose accept set is the stock suite, which is
+	// the only configuration that can hold a frozen-identifier suite.
+	device, stock, _ := stockDevice(t)
+	defer device.Close()
+
+	if !stock.IdentifierIsFrozen() {
+		t.Fatal("the stock suite's identifier is not frozen, so this proves nothing")
+	}
+
+	peerPriv, peerPub, err := suitestd.X25519KEX().GenerateKey()
+	if err != nil {
+		t.Fatalf("generating an X25519 peer key: %v", err)
+	}
+	_ = peerPriv
+	var pub NoisePublicKey
+	if err := pub.SetBytes(peerPub); err != nil {
+		t.Fatalf("building the peer key: %v", err)
+	}
+	peer, err := device.NewPeer(pub)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+
+	t.Run("a stored identifier is ignored at derivation", func(t *testing.T) {
+		/* Planted directly rather than through SetIdentifier, which now
+		 * refuses it. That is deliberate: the setter can only judge the
+		 * suite the peer resolves to WHEN IT IS CALLED, and a peer may be
+		 * given an identifier while resolving to a non-frozen suite and then
+		 * be moved onto a frozen one. So the derivation has to be
+		 * authoritative, and this is the state that reaches it. */
+		peer.suiteMu.Lock()
+		peer.identifier = []byte("a.local.identifier")
+		peer.suiteMu.Unlock()
+
+		st, err := peer.initialState(stock)
+		if err != nil {
+			t.Fatalf("initialState: %v", err)
+		}
+		if !bytes.Equal(st.ChainKey, stock.State.ChainKey) || !bytes.Equal(st.Hash, stock.State.Hash) {
+			t.Error("the peer's identifier re-seeded stock WireGuard's opening transcript")
+		}
+
+		peer.suiteMu.Lock()
+		peer.identifier = nil
+		peer.suiteMu.Unlock()
+	})
+
+	t.Run("setting one against a pinned frozen suite is refused", func(t *testing.T) {
+		if err := peer.SetIdentifier([]byte("another.local.identifier")); !errors.Is(err, errFrozenIdentifier) {
+			t.Fatalf("SetIdentifier error = %v, want errFrozenIdentifier", err)
+		}
+	})
+
+	t.Run("UAPI refuses it too", func(t *testing.T) {
+		conf := peerLine(t, pub, "peer_identifier=via.uapi")
+		if err := device.IpcSet(conf); err == nil {
+			t.Error("UAPI accepted a per-peer identifier for a frozen suite")
+		}
+	})
+
+	t.Run("a non-frozen suite still takes one", func(t *testing.T) {
+		// The refusal is specific to frozen suites, not to per-peer
+		// identifiers, which are the stated deployment model.
+		// A dynamic suite on the same curve, so the identity gate admits it
+		// and the only difference from stock is that its identifier is not
+		// frozen.
+		other, err := device.AcceptSuite([]byte(":X25519:HKDF-SHA-256:AEAD_AES_256_GCM"))
+		if err != nil {
+			t.Skipf("this build cannot serve a dynamic X25519 suite: %v", err)
+		}
+		_, otherPub, err := suitestd.X25519KEX().GenerateKey()
+		if err != nil {
+			t.Fatalf("generating an X25519 peer key: %v", err)
+		}
+		var pub2 NoisePublicKey
+		if err := pub2.SetBytes(otherPub); err != nil {
+			t.Fatalf("building the peer key: %v", err)
+		}
+		p2, err := device.NewPeer(pub2)
+		if err != nil {
+			t.Fatalf("NewPeer: %v", err)
+		}
+		if err := p2.SetSuite(other); err != nil {
+			t.Fatalf("SetSuite: %v", err)
+		}
+		if err := p2.SetIdentifier([]byte("a.local.identifier")); err != nil {
+			t.Fatalf("a non-frozen suite refused a per-peer identifier: %v", err)
+		}
+		st, err := p2.initialState(other)
+		if err != nil {
+			t.Fatalf("initialState: %v", err)
+		}
+		if bytes.Equal(st.Hash, other.State.Hash) {
+			t.Error("the per-peer identifier did not move the opening transcript")
+		}
+	})
 }

@@ -446,6 +446,25 @@ func (k P256) SharedSecret(priv, peerPub []byte) ([]byte, error) {
 	if ret := wolfSSL.Wc_ecc_import_x963_ex(peerPub, len(peerPub), &pubKey, wolfSSL.ECC_SECP256R1); ret != 0 {
 		return nil, wcErr("Wc_ecc_import_x963_ex", ret)
 	}
+	/* The import only checks the point when wolfSSL is built with
+	 * WOLFSSL_VALIDATE_ECC_IMPORT, which this build is not, so validate it
+	 * here. wc_ecc_check_key goes through _ecc_validate_public_key, which
+	 * rejects a point off the curve, the identity and a point of the wrong
+	 * order.
+	 *
+	 * This matters because of where the point comes from. On the responder
+	 * the scalar multiplication below uses the device's STATIC private key
+	 * against a point the sender chose, and it is reached before anything in
+	 * the packet is authenticated: mac1 is keyed on the responder's public
+	 * key, which is not secret. That is the precondition for an invalid-curve
+	 * attack on the long-term key.
+	 *
+	 * It also makes the two backends registered under the public name
+	 * "P-256" agree: suitestd imports through crypto/ecdh's NewPublicKey,
+	 * which has always rejected both. */
+	if ret := wolfSSL.Wc_ecc_check_key(&pubKey); ret != 0 {
+		return nil, wcErr("Wc_ecc_check_key", ret)
+	}
 
 	out := make([]byte, p256PrivateKeySize)
 	outLen := len(out)
