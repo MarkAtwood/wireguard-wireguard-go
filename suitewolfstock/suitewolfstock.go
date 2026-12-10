@@ -34,6 +34,8 @@ import (
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 
+	"golang.zx2c4.com/wireguard/internal/wcadapt"
+
 	"golang.zx2c4.com/wireguard/suite"
 )
 
@@ -83,12 +85,10 @@ var (
 	ErrKeySize   = errors.New("suitewolfstock: wrong key or nonce length")
 )
 
+// wcErr wraps a wolfCrypt return code. The body is shared with suitewolf's
+// identical helper; see wcadapt.Err.
 func wcErr(op string, ret int) error {
-	if ret == -174 {
-		return fmt.Errorf("%s returned %d, NOT_COMPILED_IN: libwolfssl was built without this algorithm, see the package comment: %w",
-			op, ret, ErrWolfCrypt)
-	}
-	return fmt.Errorf("%s returned %d: %w", op, ret, ErrWolfCrypt)
+	return wcadapt.Err(op, ret, ErrWolfCrypt)
 }
 
 // Register installs these three into the suite package's dispatch tables.
@@ -338,13 +338,6 @@ func (h *blake2sHash) Err() error { return h.err }
 func (h *blake2sHash) Size() int      { return h.size }
 func (h *blake2sHash) BlockSize() int { return blake2sBlockSize }
 
-// zero overwrites a buffer that held key material or an intermediate digest.
-func zero(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
-}
-
 // blake2sHMAC is HMAC-BLAKE2s, streamed, over wolfCrypt's BLAKE2s.
 //
 // It does NOT use go-wolfssl's Wc_Blake2s_HMAC, and that is the point. That
@@ -395,7 +388,7 @@ func NewBLAKE2sHMAC(key []byte) (hash.Hash, error) {
 			return nil, wcErr("Wc_Blake2sFinal", ret)
 		}
 		copy(h.key[:], sum[:])
-		zero(sum[:])
+		wcadapt.Zero(sum[:])
 	} else {
 		copy(h.key[:], key)
 	}
@@ -417,7 +410,7 @@ func (h *blake2sHMAC) Reset() {
 		return
 	}
 	var ipad [blake2sBlockSize]byte
-	defer zero(ipad[:])
+	defer wcadapt.Zero(ipad[:])
 	for i, b := range h.key {
 		ipad[i] = b ^ 0x36
 	}
@@ -462,7 +455,7 @@ func (h *blake2sHMAC) Sum(b []byte) []byte {
 	}
 
 	var inner [blake2sHashSize]byte
-	defer zero(inner[:])
+	defer wcadapt.Zero(inner[:])
 	if ret := wolfSSL.Wc_Blake2sFinal(&h.state, inner[:], blake2sHashSize); ret != 0 {
 		h.err = wcErr("Wc_Blake2sFinal", ret)
 		return append(b, out...)
@@ -475,7 +468,7 @@ func (h *blake2sHMAC) Sum(b []byte) []byte {
 		return append(b, out...)
 	}
 	var opad [blake2sBlockSize]byte
-	defer zero(opad[:])
+	defer wcadapt.Zero(opad[:])
 	for i, kb := range h.key {
 		opad[i] = kb ^ 0x5c
 	}
@@ -490,7 +483,7 @@ func (h *blake2sHMAC) Sum(b []byte) []byte {
 	if ret := wolfSSL.Wc_Blake2sFinal(&st, out, blake2sHashSize); ret != 0 {
 		h.err = wcErr("Wc_Blake2sFinal", ret)
 		// out may hold a partial write, and a partial MAC must not escape.
-		zero(out)
+		wcadapt.Zero(out)
 		return append(b, out...)
 	}
 	return append(b, out...)
@@ -529,12 +522,16 @@ func (a *chachaPoly) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if len(nonce) != chachaNonceSize {
 		panic("suitewolfstock: incorrect nonce length given to ChaCha20-Poly1305")
 	}
-	out := make([]byte, len(plaintext))
-	tag := make([]byte, chachaTagSize)
+	// Written through dst's spare capacity, which for the transport path is
+	// the packet buffer itself. Kept deliberately identical in shape to
+	// suitewolf's aesGCM.Seal: these two diverged once already when only one
+	// of them was moved off a scratch buffer.
+	head, region := wcadapt.SliceForAppend(dst, len(plaintext)+chachaTagSize)
+	out, tag := region[:len(plaintext)], region[len(plaintext):]
 	if err := a.oneShot(true, nonce, additionalData, plaintext, out, tag); err != nil {
 		panic("suitewolfstock: ChaCha20-Poly1305 seal failed: " + err.Error())
 	}
-	return append(append(dst, out...), tag...)
+	return head
 }
 
 func (a *chachaPoly) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
@@ -547,13 +544,22 @@ func (a *chachaPoly) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte
 	}
 	split := len(ciphertext) - chachaTagSize
 	body, tag := ciphertext[:split], ciphertext[split:]
-	out := make([]byte, len(body))
+
+	// In place when dst aliases the ciphertext, which the transport receive
+	// path does. Safe because wolfCrypt MACs the ciphertext before the
+	// decrypt overwrites it -- chacha20_poly1305.c says so at both the
+	// stitched and two-pass paths -- and ForceZeroes the output on a tag
+	// mismatch. out is exactly the body, so it cannot reach the tag.
+	head, out := wcadapt.SliceForAppend(dst, split)
 	if err := a.oneShot(false, nonce, additionalData, body, out, tag); err != nil {
 		/* Authentication failure and mechanical failure are both a refusal,
-		 * and neither reveals the plaintext. */
+		 * and neither reveals the plaintext. A mechanical failure can return
+		 * early with bytes written, and in place those are the caller's
+		 * buffer, so clear them. */
+		wcadapt.Zero(out)
 		return nil, err
 	}
-	return append(dst, out...), nil
+	return head, nil
 }
 
 // oneShot runs the AEAD in whichever direction, routing an EMPTY payload
@@ -648,7 +654,13 @@ func (a *xchachaPoly) Seal(dst, nonce, plaintext, additionalData []byte) []byte 
 	if len(nonce) != xchachaNonceSize {
 		panic("suitewolfstock: incorrect nonce length given to XChaCha20-Poly1305")
 	}
-	/* wolfCrypt appends the tag to the output, so the buffer carries both. */
+	/* wolfCrypt appends the tag to the output, so the buffer carries both.
+	 *
+	 * Deliberately NOT moved to wcadapt.SliceForAppend as chachaPoly was.
+	 * The appended-tag API would fit, but the only caller seals a cookie
+	 * reply with a nil dst, so the aliasing path would never be exercised,
+	 * and an unexercised in-place path in an AEAD is worth less than the
+	 * allocation it would save on a message that is sent only under flood. */
 	out := make([]byte, len(plaintext)+chachaTagSize)
 	if ret := wolfSSL.Wc_XChaCha20Poly1305_Encrypt(out, plaintext, additionalData,
 		nonce, a.key); ret != 0 {

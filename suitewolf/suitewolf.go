@@ -30,6 +30,7 @@ import (
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 
+	"golang.zx2c4.com/wireguard/internal/wcadapt"
 	"golang.zx2c4.com/wireguard/suite"
 )
 
@@ -79,8 +80,10 @@ var (
 	ErrClosed = errors.New("suitewolf: context is closed")
 )
 
+// wcErr wraps a wolfCrypt return code. The body is shared with
+// suitewolfstock's identical helper; see wcadapt.Err.
 func wcErr(op string, ret int) error {
-	return fmt.Errorf("%s returned %d: %w", op, ret, ErrWolfCrypt)
+	return wcadapt.Err(op, ret, ErrWolfCrypt)
 }
 
 // Register installs the wolfCrypt implementations into the suite package's
@@ -119,6 +122,12 @@ func Register() {
 /* ---------- SHA-256 ---------- */
 
 // sha256Hash adapts wolfCrypt's SHA-256 to hash.Hash.
+//
+// COUNTERPART: suitewolfstock.blake2sHash, the same sticky-error skeleton.
+// They are separate because a FIPS binary must not contain BLAKE2s at all.
+// The two already diverged once: this one snapshots its context so Sum does
+// not disturb the running state, and that one consumes it. Check both when
+// changing either.
 //
 // Sum must not disturb the running state, and wolfCrypt's Final both finalises
 // and resets, so Sum finalises a copy made with Wc_Sha256Copy. That is why this
@@ -224,27 +233,6 @@ func NewAESGCM(key []byte) (cipher.AEAD, error) {
 func (a *aesGCM) NonceSize() int { return gcmNonceSize }
 func (a *aesGCM) Overhead() int  { return gcmTagSize }
 
-// sliceForAppend extends dst by n bytes, returning the whole slice and just
-// the appended region. It is the pattern crypto/cipher's own GCM uses.
-//
-// This is what makes an in-place call allocation free. cipher.AEAD lets a
-// caller pass buf[:0] as dst and buf as the input, and both transport paths do
-// exactly that, so the appended region aliases the input and wolfCrypt writes
-// over the packet in the buffer it arrived in. Without it, the backend
-// allocated a payload-sized scratch buffer and copied it back, once per packet.
-//
-// When dst has no room the behaviour is the old one: allocate and copy. The
-// handshake and cookie call sites pass a nil dst and land there.
-func sliceForAppend(dst []byte, n int) (head, tail []byte) {
-	if total := len(dst) + n; cap(dst) >= total {
-		head = dst[:total]
-	} else {
-		head = make([]byte, total)
-		copy(head, dst)
-	}
-	return head, head[len(dst):]
-}
-
 // withAes builds a keyed wolfCrypt AES context, runs fn, and frees it.
 func (a *aesGCM) withAes(fn func(aes *wolfSSL.Aes) error) error {
 	aes := wolfSSL.Wc_AesAllocAligned()
@@ -266,6 +254,11 @@ func (a *aesGCM) withAes(fn func(aes *wolfSSL.Aes) error) error {
 
 // Seal appends the ciphertext and tag to dst.
 //
+// COUNTERPART: suitewolfstock.chachaPoly.Seal and Open, which are this line
+// for line apart from the primitive and the nonce width. They diverged once,
+// when this pair was moved off a scratch buffer and that one was not. Check
+// both when changing either.
+//
 // It panics on a wolfCrypt failure, which is what cipher.AEAD requires: Seal
 // has no error return, and returning a plausible-looking buffer that was never
 // encrypted would be far worse than a crash.
@@ -282,7 +275,7 @@ func (a *aesGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	// A partially overlapping dst would have body aliasing plaintext at a
 	// shifted offset and would corrupt it; that is the caller's contract to
 	// keep, and both transport call sites keep it.
-	head, out := sliceForAppend(dst, len(plaintext)+gcmTagSize)
+	head, out := wcadapt.SliceForAppend(dst, len(plaintext)+gcmTagSize)
 	body, tag := out[:len(plaintext)], out[len(plaintext):]
 	err := a.withAes(func(aes *wolfSSL.Aes) error {
 		if ret := wolfSSL.Wc_AesGcmEncrypt(aes, body, plaintext, nonce, tag, additionalData); ret != 0 {
@@ -319,7 +312,7 @@ func (a *aesGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 	// ciphertext's storage, via ciphertext[:0], or not to overlap it at all. A
 	// partially overlapping dst would put out on top of the tag; that is the
 	// caller's contract to keep, and both transport call sites keep it.
-	head, out := sliceForAppend(dst, split)
+	head, out := wcadapt.SliceForAppend(dst, split)
 
 	err := a.withAes(func(aes *wolfSSL.Aes) error {
 		if ret := wolfSSL.Wc_AesGcmDecrypt(aes, out, body, nonce, tag, additionalData); ret != 0 {
@@ -469,6 +462,10 @@ func (k P256) SharedSecret(priv, peerPub []byte) ([]byte, error) {
 
 // sha384Hash adapts wolfCrypt's SHA-384 to hash.Hash by buffering its input
 // and hashing with the one-shot API.
+//
+// COUNTERPART: suitewolfstock.blake2sHMAC was the same buffer-everything
+// shape until it was rewritten to stream; this one still buffers, for the cgo
+// reason in the ponytail note below. Check both when changing either.
 //
 // SHA-384 is approved, so a suite naming it is a second FIPS suite, and because
 // its digest is 48 bytes where SHA-256's is 32 it also gives a different

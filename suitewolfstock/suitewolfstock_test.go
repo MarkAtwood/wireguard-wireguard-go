@@ -544,3 +544,78 @@ func TestBLAKE2sHMACStreams(t *testing.T) {
 		}
 	})
 }
+
+// TestChaChaPolyInPlace covers the aliasing the transport path relies on after
+// chachaPoly was moved off a scratch buffer, matching suitewolf's aesGCM. The
+// oracle is golang.org/x/crypto/chacha20poly1305, not this backend.
+func TestChaChaPolyInPlace(t *testing.T) {
+	key := make([]byte, chachaKeySize)
+	for i := range key {
+		key[i] = byte(i + 7)
+	}
+	aead, err := NewChaCha20Poly1305(key)
+	if err != nil {
+		t.Fatalf("NewChaCha20Poly1305: %v", err)
+	}
+	oracle, err := chacha20poly1305.New(key)
+	if err != nil {
+		t.Fatalf("chacha20poly1305.New: %v", err)
+	}
+	nonce := make([]byte, chachaNonceSize)
+	for i := range nonce {
+		nonce[i] = byte(0x40 + i)
+	}
+
+	// Zero is the case that matters most: the handshake response carries an
+	// empty encrypted field and every keepalive is an empty packet, and those
+	// route through the incremental path rather than the one-shot.
+	for _, n := range []int{0, 1, 15, 16, 63, 64, 1424} {
+		t.Run(fmt.Sprintf("payload_%d", n), func(t *testing.T) {
+			plain := make([]byte, n)
+			for i := range plain {
+				plain[i] = byte(i % 241)
+			}
+			aad := []byte("aad")
+			want := oracle.Seal(nil, nonce, plain, aad)
+
+			buf := make([]byte, n, n+chachaTagSize)
+			copy(buf, plain)
+			got := aead.Seal(buf[:0], nonce, buf[:n], aad)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("in-place seal gave %x, oracle %x", got, want)
+			}
+			if alt := aead.Seal(nil, nonce, plain, aad); !bytes.Equal(alt, want) {
+				t.Fatalf("out-of-place seal gave %x, oracle %x", alt, want)
+			}
+
+			work := make([]byte, len(got))
+			copy(work, got)
+			opened, err := aead.Open(work[:0], nonce, work, aad)
+			if err != nil {
+				t.Fatalf("in-place open: %v", err)
+			}
+			if !bytes.Equal(opened, plain) {
+				t.Fatalf("in-place open gave %x, want %x", opened, plain)
+			}
+		})
+	}
+
+	t.Run("a tampered tag is refused and the buffer is cleared", func(t *testing.T) {
+		plain := []byte("plaintext that must not survive a bad tag")
+		sealed := aead.Seal(nil, nonce, plain, nil)
+		work := make([]byte, len(sealed))
+		copy(work, sealed)
+		work[len(work)-1] ^= 0x01
+
+		out, err := aead.Open(work[:0], nonce, work, nil)
+		if err == nil {
+			t.Fatal("Open accepted a tampered tag")
+		}
+		if out != nil {
+			t.Fatalf("Open returned %x alongside an error", out)
+		}
+		if bytes.Contains(work, plain) {
+			t.Fatal("the plaintext is readable in the buffer after a failed open")
+		}
+	})
+}
