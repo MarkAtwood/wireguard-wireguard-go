@@ -280,3 +280,120 @@ func TestSetPrivateKeyUnpinsPeersOnDroppedSuites(t *testing.T) {
 		t.Errorf("the dump still names the dropped suite:\n%s", conf2)
 	}
 }
+
+// TestPrivateKeyOfAnyRegisteredLengthIsConfigurable covers the only path by
+// which private_key= reaches a device.
+//
+// FromHex insisted on exactly NoisePrivateKeySize, so every key exchange but
+// P-256 was unconfigurable: P-384's scalar is 48 bytes, SetBytes has always
+// accepted 1 to NoiseMaxPrivateKeySize, and the get side already emitted
+// Bytes() at whatever length the identity had. So a 48-byte identity was
+// dumped as 96 hex characters that the set path then refused -- a device whose
+// own configuration would not re-apply.
+func TestPrivateKeyOfAnyRegisteredLengthIsConfigurable(t *testing.T) {
+	registerOtherCurvesForTest(t)
+
+	p384Priv, _, err := suitestd.P384KEX().GenerateKey()
+	if err != nil {
+		t.Fatalf("generating a P-384 key: %v", err)
+	}
+	if len(p384Priv) != 48 {
+		t.Fatalf("P-384 scalar is %d bytes, expected 48", len(p384Priv))
+	}
+
+	p256Priv, err := newPrivateKey(testKEX())
+	if err != nil {
+		t.Fatalf("generating a P-256 key: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		priv []byte
+		// prefix puts the device on a suite the identity can serve. A key
+		// whose curve is not the local suite's is refused by the identity
+		// gate, correctly, so configuring a P-384 device means naming its
+		// suite first -- which is the order wg-quick writes anyway.
+		prefix string
+	}{
+		{name: "a 32 byte P-256 scalar", priv: p256Priv.Bytes()},
+		{
+			name: "a 48 byte P-384 scalar",
+			priv: p384Priv,
+			prefix: "accept_suite=" + p384SuiteName + "\n" +
+				"local_suite=" + p384SuiteName + "\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tun := tuntest.NewChannelTUN()
+			device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelSilent, ""))
+			defer device.Close()
+
+			line := "private_key=" + hex.EncodeToString(tt.priv) + "\n"
+			if err := device.IpcSet(tt.prefix + line); err != nil {
+				t.Fatalf("installing a %d byte identity: %v", len(tt.priv), err)
+			}
+
+			// The dump has to carry it back at the same length, and the set
+			// path has to take what the get path produced.
+			conf, err := device.IpcGet()
+			if err != nil {
+				t.Fatalf("IpcGet: %v", err)
+			}
+			want := "private_key=" + hex.EncodeToString(tt.priv)
+			if !strings.Contains(conf, want) {
+				t.Fatalf("the dump does not report the identity at its own length:\n%s", conf)
+			}
+
+			replay := tuntest.NewChannelTUN()
+			restored := NewDevice(replay.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelSilent, ""))
+			defer restored.Close()
+			if err := restored.IpcSet(tt.prefix + line); err != nil {
+				t.Fatalf("replaying the identity: %v", err)
+			}
+			if !bytes.Equal(restored.staticIdentity.privateKey.Bytes(), tt.priv) {
+				t.Error("the replayed identity does not match")
+			}
+		})
+	}
+
+	t.Run("a key the local suite cannot serve is refused, not silently dropped", func(t *testing.T) {
+		/* The UAPI handler used to discard SetPrivateKey's error, so this
+		 * answered success while the device kept no key at all, which then
+		 * surfaced as every handshake failing with a configuration that
+		 * looked applied. */
+		tun := tuntest.NewChannelTUN()
+		device := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelSilent, ""))
+		defer device.Close()
+
+		// A 48 byte scalar against the seeded P-256 local suite.
+		err := device.IpcSet("private_key=" + hex.EncodeToString(p384Priv) + "\n")
+		if err == nil {
+			t.Fatal("a key the local suite cannot serve was accepted")
+		}
+		if n := len(device.staticIdentity.privateKey.Bytes()); n != 0 {
+			t.Errorf("the device kept %d bytes of a refused key", n)
+		}
+	})
+
+	t.Run("a key longer than the maximum is still refused", func(t *testing.T) {
+		var key NoisePrivateKey
+		tooLong := hex.EncodeToString(bytes.Repeat([]byte{1}, NoiseMaxPrivateKeySize+1))
+		if err := key.FromHex(tooLong); err == nil {
+			t.Error("a key over NoiseMaxPrivateKeySize was accepted")
+		}
+	})
+
+	t.Run("an empty key is still refused", func(t *testing.T) {
+		var key NoisePrivateKey
+		if err := key.FromHex(""); err == nil {
+			t.Error("an empty key was accepted")
+		}
+	})
+
+	t.Run("malformed hex is still refused", func(t *testing.T) {
+		var key NoisePrivateKey
+		if err := key.FromHex("zz"); err == nil {
+			t.Error("malformed hex was accepted")
+		}
+	})
+}

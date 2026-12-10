@@ -205,9 +205,22 @@ func (key NoisePrivateKey) Equals(tar NoisePrivateKey) bool {
 	return wolfSSL.ConstantCompare(key.Bytes(), tar.Bytes(), key.n) == 1
 }
 
+// FromHex takes the length from the string, as the public half does.
+//
+// Insisting on exactly NoisePrivateKeySize made every key exchange but
+// P-256 unconfigurable: this is the only path by which private_key= reaches
+// the device, SetBytes accepts 1 to NoiseMaxPrivateKeySize, and P-384's
+// scalar is 48 bytes. The get side already emits Bytes() at whatever length
+// the identity has, so a 48-byte key was dumped as 96 hex characters that the
+// set path then refused -- a device whose own configuration would not re-apply.
+//
+// Nothing here selects an algorithm. Hex is two characters per byte, so the
+// encoded length is unambiguous, and what the key must AGREE with is checked
+// where the suite is known: staticIdentityUsableWith for this device, and the
+// key exchange itself for a peer.
 func (key *NoisePrivateKey) FromHex(src string) (err error) {
-	buf := make([]byte, NoisePrivateKeySize)
-	if err := loadExactHex(buf, src); err != nil {
+	buf, err := hex.DecodeString(src)
+	if err != nil {
 		return err
 	}
 	return key.SetBytes(buf)

@@ -248,7 +248,14 @@ func (device *Device) handleDeviceLine(key, value string) error {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set private_key: %w", err)
 		}
 		device.log.Verbosef("UAPI: Updating private key")
-		device.SetPrivateKey(sk)
+		/* Reported, not discarded. SetPrivateKey fails whenever the key
+		 * cannot serve this device's local suite -- a 48 byte P-384 scalar
+		 * against a P-256 local suite, for instance -- and throwing the error
+		 * away left private_key= answering success while the device kept no
+		 * key at all, which then surfaced as every handshake failing. */
+		if err := device.SetPrivateKey(sk); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set private_key: %w", err)
+		}
 
 	case "listen_port":
 		port, err := strconv.ParseUint(value, 10, 16)
