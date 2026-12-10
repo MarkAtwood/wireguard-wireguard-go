@@ -212,6 +212,18 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 	// suites may now share a length and the old blanket refusal is gone with
 	// the router that needed it. Two refusals replace it, both about the
 	// boundary with the nameless pair.
+	/* Both branches compare the same quantity, the length each suite's
+	 * initiation ACTUALLY arrives with, and both get it from
+	 * framedInitiationSize so they cannot drift apart. The relation is
+	 * symmetric, so it has to be checked from whichever side is arriving:
+	 * checking it in one branch only made the refusal depend on the order the
+	 * suites were accepted in.
+	 *
+	 * The order that skipped the check is the one the device itself produces.
+	 * suiteConfig sorts the accept set before emission, a dynamic name leads
+	 * with ':' (0x3A) and both frozen names with 'N' (0x4E), so replaying a
+	 * get accepts every named suite before the nameless ones. */
+	framed := framedInitiationSize(layout, name)
 	if !carriesWireName(name) {
 		// Anything without a dynamic name is resolved by length, so admitting
 		// an arbitrary one would rebuild the routing table this removes.
@@ -219,10 +231,24 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 			return wire.Layout{}, fmt.Errorf("%q has no leading colon: %w", name, errNamelessNotFrozen)
 		}
 		for other, c := range device.suites.accepted {
-			if other != name && !carriesWireName(other) &&
-				c.layout.InitiationSize() == layout.InitiationSize() {
+			if other == name {
+				continue
+			}
+			otherFramed := framedInitiationSize(c.layout, other)
+			if !carriesWireName(other) && otherFramed == framed {
 				return wire.Layout{}, fmt.Errorf("%q and %q are both nameless and both frame a %d byte initiation: %w",
-					other, name, layout.InitiationSize(), errSuiteLengthCollision)
+					other, name, framed, errSuiteLengthCollision)
+			}
+			/* The named branch's refusal, seen from the other side: an
+			 * already-accepted named suite whose framed length is this
+			 * nameless suite's would be resolved as this one, because
+			 * suiteForInitiation matches the nameless pair by exact length
+			 * before it looks for a name tail at all. Its peers would go
+			 * silently unreachable, their initiations parsed as this layout
+			 * with the name tail still attached. */
+			if carriesWireName(other) && otherFramed == framed {
+				return wire.Layout{}, fmt.Errorf("%q framed with its name is %d bytes, the length of nameless %q: %w",
+					other, otherFramed, name, errNamedLooksNameless)
 			}
 		}
 	} else {
@@ -230,7 +256,6 @@ func (device *Device) accept(s *suite.Suite) (wire.Layout, error) {
 		// framing plus its name plus the length byte lands exactly on a
 		// nameless initiation size would be read as nameless and fail to
 		// authenticate. Refuse it here, where the mistake is being made.
-		framed := layout.InitiationSize() + len(name) + 1
 		for other, c := range device.suites.accepted {
 			if !carriesWireName(other) && c.layout.InitiationSize() == framed {
 				return wire.Layout{}, fmt.Errorf("%q framed with its name is %d bytes, the length of nameless %q: %w",

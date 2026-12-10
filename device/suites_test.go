@@ -8,10 +8,14 @@ package device
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"strings"
 	"testing"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
 	"golang.zx2c4.com/wireguard/suite"
+	"golang.zx2c4.com/wireguard/suitestd"
+	"golang.zx2c4.com/wireguard/suitewolf"
 	"golang.zx2c4.com/wireguard/wire"
 )
 
@@ -510,4 +514,142 @@ func TestReacceptingTheSameSuiteIsNotACollision(t *testing.T) {
 	if _, err := device.AcceptSuite(sha384); err != nil {
 		t.Errorf("re-accepting the same suite failed: %v", err)
 	}
+}
+
+// TestNamelessCollisionGuardIsSymmetric covers the refusal that keeps a named
+// suite from being read as a nameless one.
+//
+// The relation is symmetric but the check was not: the named branch scanned
+// the accepted nameless suites, and the nameless branch scanned only other
+// nameless ones. So a collision was caught when the nameless suite was
+// accepted first and admitted when the named one was.
+//
+// The admitting order is the one the device itself produces. suiteConfig sorts
+// the accept set before emission, a dynamic name leads with ':' and both
+// frozen names with 'N', so replaying a get accepts every named suite before
+// the nameless ones.
+//
+// Admitted, the damage is silent: suiteForInitiation matches the nameless pair
+// by exact length before it looks for a name tail, so the nameless suite wins
+// every packet of that length and the named suite's peers go unreachable with
+// only "Received invalid initiation message" in the log.
+func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
+	registerOtherCurvesForTest(t)
+
+	probe := randDevice(t)
+	legacy, ok := probe.acceptedSuite(LegacyHandshakeName)
+	if !ok {
+		t.Fatal("a fresh device does not accept the deployed suite")
+	}
+	legacyLayout, err := wire.LayoutFor(legacy)
+	if err != nil {
+		t.Fatalf("layout for the deployed suite: %v", err)
+	}
+	probe.Close()
+	target := legacyLayout.InitiationSize()
+
+	// A named suite on a smaller curve, whose name is then sized so that its
+	// framed initiation lands exactly on the nameless suite's length. The
+	// length is computed rather than hardcoded so this keeps testing the
+	// collision if any layout changes.
+	reg := suite.NewRegistry()
+	const placeholder = ":placeholder"
+	sized, err := reg.AcceptLegacy([]byte(placeholder), suitestd.NameX25519,
+		suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
+	if err != nil {
+		t.Fatalf("building a probe suite: %v", err)
+	}
+	sizedLayout, err := wire.LayoutFor(sized)
+	if err != nil {
+		t.Fatalf("layout for the probe suite: %v", err)
+	}
+	nameLen := target - sizedLayout.InitiationSize() - 1
+	if nameLen < 2 || nameLen > wire.MaxNameSize {
+		t.Skipf("no name length in [2,%d] makes a %d byte layout frame %d bytes (would need %d)",
+			wire.MaxNameSize, sizedLayout.InitiationSize(), target, nameLen)
+	}
+	collidingName := ":" + strings.Repeat("x", nameLen-1)
+
+	build := func(t *testing.T) (named, nameless *suite.Suite) {
+		t.Helper()
+		r := suite.NewRegistry()
+		named, err := r.AcceptLegacy([]byte(collidingName), suitestd.NameX25519,
+			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
+		if err != nil {
+			t.Fatalf("building the named suite: %v", err)
+		}
+		return named, legacy
+	}
+
+	// Sanity: the two really do collide, or neither order proves anything.
+	named, nameless := build(t)
+	namedLayout, err := wire.LayoutFor(named)
+	if err != nil {
+		t.Fatalf("layout for the named suite: %v", err)
+	}
+	if got := framedInitiationSize(namedLayout, string(named.Name())); got != target {
+		t.Fatalf("the named suite frames %d bytes, the nameless one is %d; no collision to test", got, target)
+	}
+
+	accept := func(t *testing.T, d *Device, s *suite.Suite) error {
+		t.Helper()
+		d.suites.Lock()
+		defer d.suites.Unlock()
+		_, err := d.accept(s)
+		return err
+	}
+
+	t.Run("nameless first, then named", func(t *testing.T) {
+		d := randDevice(t)
+		defer d.Close()
+		d.ReplaceSuites()
+		if err := accept(t, d, nameless); err != nil {
+			t.Fatalf("accepting the nameless suite: %v", err)
+		}
+		if err := accept(t, d, named); !errors.Is(err, errNamedLooksNameless) {
+			t.Fatalf("accepting the named suite second gave %v, want errNamedLooksNameless", err)
+		}
+	})
+
+	t.Run("named first, then nameless", func(t *testing.T) {
+		d := randDevice(t)
+		defer d.Close()
+		d.ReplaceSuites()
+		if err := accept(t, d, named); err != nil {
+			t.Fatalf("accepting the named suite: %v", err)
+		}
+		// This is the order that used to admit the collision.
+		if err := accept(t, d, nameless); !errors.Is(err, errNamedLooksNameless) {
+			t.Fatalf("accepting the nameless suite second gave %v, want errNamedLooksNameless", err)
+		}
+	})
+
+	t.Run("a non-colliding pair is still accepted in both orders", func(t *testing.T) {
+		// The guard must refuse a collision, not every mixture of named and
+		// nameless suites.
+		r := suite.NewRegistry()
+		short, err := r.AcceptLegacy([]byte(":short"), suitestd.NameX25519,
+			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
+		if err != nil {
+			t.Fatalf("building a short-named suite: %v", err)
+		}
+		shortLayout, err := wire.LayoutFor(short)
+		if err != nil {
+			t.Fatalf("layout: %v", err)
+		}
+		if framedInitiationSize(shortLayout, ":short") == target {
+			t.Skip("the short name collides too, so it cannot serve as the control")
+		}
+		for _, order := range [][2]*suite.Suite{{nameless, short}, {short, nameless}} {
+			d := randDevice(t)
+			d.ReplaceSuites()
+			if err := accept(t, d, order[0]); err != nil {
+				t.Fatalf("accepting %q: %v", order[0].Name(), err)
+			}
+			if err := accept(t, d, order[1]); err != nil {
+				t.Fatalf("accepting %q after %q: %v", order[1].Name(), order[0].Name(), err)
+			}
+			d.Close()
+		}
+	})
 }
