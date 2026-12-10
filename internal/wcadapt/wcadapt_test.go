@@ -30,6 +30,11 @@ func TestSliceForAppend(t *testing.T) {
 
 	t.Run("a dst without room allocates and copies", func(t *testing.T) {
 		buf := []byte("KEEP")
+		// Which branch this subtest takes is a fact about the conversion's
+		// capacity, not something the subtest's name can assert on its own.
+		if cap(buf) >= len(buf)+10 {
+			t.Fatalf("dst has cap %d, so 10 more bytes fit and this is the non-allocating path", cap(buf))
+		}
 		head, tail := SliceForAppend(buf, 10)
 		if len(head) != 14 || len(tail) != 10 {
 			t.Fatalf("head %d tail %d, want 14 and 10", len(head), len(tail))
@@ -37,9 +42,15 @@ func TestSliceForAppend(t *testing.T) {
 		if !bytes.HasPrefix(head, []byte("KEEP")) {
 			t.Error("the existing bytes were not copied into the new array")
 		}
-		tail[0] = 0xBB
+		// The allocating path must return a FRESH array, which is the array
+		// identity rather than the content: head and buf share only index 0,
+		// since tail[0] is head[len(buf)] and no index of buf reaches it.
+		if &head[0] == &buf[0] {
+			t.Error("the new array aliases dst's, so appending would overwrite the caller's bytes")
+		}
+		head[0] = 0xBB
 		if buf[0] == 0xBB {
-			t.Error("the new array aliases the old one")
+			t.Error("a write through head reached dst's array")
 		}
 	})
 
