@@ -17,9 +17,10 @@ import (
 )
 
 // Known answers from oracles/stock-primitives-oracle.py in the
-// WOLFGUARD-AGILITY project, computed with Python's hashlib and hmac and with
-// pyca/cryptography 41.0.7. None of them came from wolfCrypt or from this
-// repository.
+// WOLFGUARD-AGILITY project, computed with Python's hashlib and hmac, with
+// pyca/cryptography 41.0.7, and with libsodium by way of PyNaCl, which is the
+// one of the three that exposes XChaCha20-Poly1305. None of them came from
+// wolfCrypt or from this repository.
 //
 // That matters more here than anywhere else in this tree. Three bugs in this
 // epic had one shape, an implementation checked against itself, and a wolfCrypt
@@ -41,6 +42,17 @@ const (
 	katAEADNonce       = "000102030405060708090a0b"
 	katAEADAAD         = "additional data"
 	katChaChaSealed    = "6c1c3c13ce92adaa528996cdc15ce85da04780c95ab9934144349b24d370d59d4177e482d8b2fc71d1bd0a13d09f30c63232098ab64c05db04"
+
+	// The same AEAD under the ALL-ZERO nonce the handshake transcript uses,
+	// and the two empty-payload cases: a response's encrypted_nothing and a
+	// keepalive. These check the wiring and not just the primitive.
+	katChaChaSealedZeroNonce  = "f1715ae4a324c63cb13d67219a3c914a993279937002dc88196fa5a8368bce4aa060719ff36447fa320ecc337e8dca6e886e3c08637091c662"
+	katChaChaSealedEmpty      = "943a6ffabec717235412fafca868f599"
+	katChaChaSealedEmptyNoAAD = "f6875690c6312675b993ad05b8843c11"
+
+	// The cookie reply's AEAD, from libsodium.
+	katXNonce        = "6465666768696a6b6c6d6e6f707172737475767778797a7b"
+	katXChaChaSealed = "749fe76d9009edae114e41f538602db90fdb3c8b85d9883f3ca3d93181cc5ab737f255d796be5071f7d6fb29d2a97392f9e7bd252b10d7ace6"
 )
 
 func unhex(t *testing.T, s string) []byte {
@@ -330,13 +342,20 @@ func TestAnEmptyPayloadSealsAndOpens(t *testing.T) {
 	}
 }
 
-// TestXChaCha20Poly1305MatchesXCrypto cross-validates the cookie reply's AEAD
-// against a second independent implementation.
+// TestXChaCha20Poly1305MatchesXCrypto checks the cookie reply's AEAD against
+// two sources, neither of them wolfCrypt.
 //
-// pyca/cryptography 41 does not expose XChaCha20-Poly1305, so there is no
-// Python oracle for this one. golang.org/x/crypto is an independent
-// implementation of it and serves the same purpose: it is not wolfCrypt, and
-// agreement between two unrelated implementations is not self-agreement.
+// First a known answer from libsodium, which is what the oracle script uses
+// for this one primitive. pyca/cryptography 41 does not expose
+// XChaCha20-Poly1305 -- reconstructing HChaCha20 in the oracle would have made
+// it an implementation rather than an oracle -- so the vector comes from PyNaCl
+// instead. An earlier version of this comment said there was no Python oracle
+// at all, which the script contradicted, and a reader could not tell which of
+// the two was stale.
+//
+// Then golang.org/x/crypto, a third implementation, because each must open
+// what the other sealed: that is the property interop needs and the one a
+// pasted vector cannot check.
 func TestXChaCha20Poly1305MatchesXCrypto(t *testing.T) {
 	key := unhex(t, katAEADKey)
 	nonce := bytes.Repeat([]byte{0x5A}, xchachaNonceSize)
@@ -345,6 +364,11 @@ func TestXChaCha20Poly1305MatchesXCrypto(t *testing.T) {
 	wolf, err := NewXChaCha20Poly1305(key)
 	if err != nil {
 		t.Fatalf("NewXChaCha20Poly1305: %v", err)
+	}
+
+	if got, want := wolf.Seal(nil, unhex(t, katXNonce), []byte(katMessage), aad),
+		unhex(t, katXChaChaSealed); !bytes.Equal(got, want) {
+		t.Errorf("sealed under the oracle's nonce\n got %x\nwant %x", got, want)
 	}
 	ref, err := chacha20poly1305.NewX(key)
 	if err != nil {
@@ -820,5 +844,56 @@ func TestTheCallersPrivateKeyIsNotModified(t *testing.T) {
 	}
 	if !bytes.Equal(priv, before) {
 		t.Errorf("SharedSecret clamped the caller's key in place\n got %x\nwant %x", priv, before)
+	}
+}
+
+// TestTheTranscriptNonceVectorsMatchTheOracle consumes the three zero-nonce
+// known answers that the oracle script emitted and nothing used.
+//
+// The handshake transcript seals under an ALL-ZERO nonce, which Noise_IK may
+// do because each transcript key is used once, and two of the shapes that
+// matters for carry no payload at all: a response's encrypted_nothing and
+// every keepalive. So these check the wiring and not only the primitive.
+//
+// TestAnEmptyPayloadSealsAndOpens already covers the empty cases against
+// x/crypto, which is genuinely independent of wolfCrypt, so this is not a
+// coverage hole being filled. It is a provenance one: the script emitted
+// twenty vectors and this file pasted fifteen, so a reader comparing the two
+// could not tell which source was authoritative. These are the stronger
+// oracle of the two, being a pasted answer from a third implementation rather
+// than a cross-check against a library in this module's own go.sum.
+func TestTheTranscriptNonceVectorsMatchTheOracle(t *testing.T) {
+	aead, err := NewChaCha20Poly1305(unhex(t, katAEADKey))
+	if err != nil {
+		t.Fatalf("NewChaCha20Poly1305: %v", err)
+	}
+	zero := make([]byte, chachaNonceSize)
+	aad := []byte(katAEADAAD)
+
+	for _, tc := range []struct {
+		name      string
+		plaintext []byte
+		aad       []byte
+		want      string
+	}{
+		{"the full message", []byte(katMessage), aad, katChaChaSealedZeroNonce},
+		{"an empty payload with aad", nil, aad, katChaChaSealedEmpty},
+		{"an empty payload without aad", nil, nil, katChaChaSealedEmptyNoAAD},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := unhex(t, tc.want)
+			if got := aead.Seal(nil, zero, tc.plaintext, tc.aad); !bytes.Equal(got, want) {
+				t.Errorf("sealed\n got %x\nwant %x", got, want)
+			}
+			// Opening the ORACLE's ciphertext, not our own, so a wrong
+			// implementation cannot agree with itself here either.
+			opened, err := aead.Open(nil, zero, want, tc.aad)
+			if err != nil {
+				t.Fatalf("could not open the oracle's ciphertext: %v", err)
+			}
+			if !bytes.Equal(opened, tc.plaintext) {
+				t.Errorf("opened %x, want %x", opened, tc.plaintext)
+			}
+		})
 	}
 }
