@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.zx2c4.com/wireguard/initialstate"
 )
@@ -296,6 +297,21 @@ func TestUAPIRoundTripsIdentifiers(t *testing.T) {
 // on the end state: every accepted suite's transcript state must match a fresh
 // derivation under the identifier the device now reports. A suite left behind
 // by a concurrent change does not.
+//
+// Two things used to erase that evidence before it was read
+// (WOLFGUARD-AGILITY-ru33.76). The racing goroutine retired the newcomer at
+// the end of every iteration, so the suite whose derivation the bug corrupts
+// was not in the accept set when the assertion ran. And the test called
+// SetIdentifier once more after wg.Wait(), which unconditionally re-derives
+// the state of EVERY accepted suite -- so the assertion compared a freshly
+// re-derived state against a fresh derivation, and passed with the bug
+// reintroduced in its maximal form.
+//
+// The evidence survives only when an AcceptSuite insert is the LAST write, so
+// the stress loop is followed by controlled attempts at the window: a single
+// AcceptSuite released simultaneously with a single SetIdentifier, with
+// nothing after them. The stress loop is kept because it exercises the
+// repeated re-derivation, but it is not what makes this able to fail.
 func TestAcceptSuiteUnderConcurrentSetIdentifier(t *testing.T) {
 	device := randDevice(t)
 	defer device.Close()
@@ -333,36 +349,95 @@ func TestAcceptSuiteUnderConcurrentSetIdentifier(t *testing.T) {
 	}()
 
 	wg.Wait()
+	if t.Failed() {
+		return
+	}
 
-	// Settle on one identifier and accept the suite a final time, so the
-	// accept set holds more than the seeded entry.
-	if err := device.SetIdentifier(identifiers[1]); err != nil {
-		t.Fatalf("SetIdentifier: %v", err)
+	/* Controlled attempts at the window, each ending with the newcomer still
+	 * accepted and NOTHING after it: one AcceptSuite and one SetIdentifier
+	 * released together, then the assertion. A SetIdentifier here would
+	 * re-derive the whole accept set and destroy whatever the race produced,
+	 * which is what the old settle step did. */
+	for attempt := 0; attempt < 50; attempt++ {
+		if err := device.SetIdentifier(identifiers[0]); err != nil {
+			t.Fatalf("attempt %d: SetIdentifier: %v", attempt, err)
+		}
+		if _, ok := device.acceptedSuite(sha384SuiteName); ok {
+			if err := device.UnacceptSuite(sha384SuiteName); err != nil {
+				t.Fatalf("attempt %d: UnacceptSuite: %v", attempt, err)
+			}
+		}
+
+		/* AcceptSuite goes first and SetIdentifier follows a moment later,
+		 * which biases the interleaving towards the dangerous one: the read
+		 * of the identifier before the change, the insert after it. The order
+		 * only affects how often the window is reached; correct code is
+		 * atomic under every interleaving, so this cannot make the test pass
+		 * when it should fail. Released simultaneously, the two orders are
+		 * equally likely and the window is reached about three times in ten.
+		 */
+		var race sync.WaitGroup
+		race.Add(2)
+		go func() {
+			defer race.Done()
+			if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
+				t.Errorf("attempt %d: AcceptSuite: %v", attempt, err)
+			}
+		}()
+		time.Sleep(50 * time.Microsecond)
+		go func() {
+			defer race.Done()
+			if err := device.SetIdentifier(identifiers[1]); err != nil {
+				t.Errorf("attempt %d: SetIdentifier: %v", attempt, err)
+			}
+		}()
+		race.Wait()
+		if t.Failed() {
+			return
+		}
+
+		assertEveryAcceptedSuiteMatchesTheIdentifier(t, device, attempt)
+		if t.Failed() {
+			return
+		}
 	}
-	if _, err := device.AcceptSuite([]byte(sha384SuiteName)); err != nil {
-		t.Fatalf("AcceptSuite: %v", err)
-	}
+}
+
+// assertEveryAcceptedSuiteMatchesTheIdentifier is the end-state check: every
+// suite in the accept set must carry a transcript state derived under the
+// identifier the device reports.
+//
+// The identifier and the accept set are read first, and the derivation is done
+// here rather than taken from the suite, so nothing in the device computes the
+// expected value.
+func assertEveryAcceptedSuiteMatchesTheIdentifier(t *testing.T, device *Device, attempt int) {
+	t.Helper()
 
 	id := device.deviceIdentifier()
 	accepted, _ := device.suiteConfig()
 	if len(accepted) < 2 {
-		t.Fatalf("only %d suites accepted, so this proves little", len(accepted))
+		t.Fatalf("attempt %d: only %d suites accepted, so this proves little", attempt, len(accepted))
 	}
 	for _, name := range accepted {
 		s, ok := device.acceptedSuite(name)
 		if !ok {
-			t.Fatalf("%q is listed but not accepted", name)
+			t.Fatalf("attempt %d: %q is listed but not accepted", attempt, name)
+		}
+		// Stock WireGuard's identifier is part of its construction and is
+		// deliberately not re-derived, so it is not evidence either way.
+		if s.IdentifierIsFrozen() {
+			continue
 		}
 		want, err := initialstate.Derive(s.NewHash, []byte(name), id)
 		if err != nil {
-			t.Fatalf("deriving the expected state for %q: %v", name, err)
+			t.Fatalf("attempt %d: deriving the expected state for %q: %v", attempt, name, err)
 		}
 		if !bytes.Equal(s.State.Hash, want.Hash) {
-			t.Errorf("%q has a transcript hash derived from a different identifier than %q the device reports",
-				name, id)
+			t.Errorf("attempt %d: %q has a transcript hash derived from a different identifier than %q the device reports",
+				attempt, name, id)
 		}
 		if !bytes.Equal(s.State.ChainKey, want.ChainKey) {
-			t.Errorf("%q has a chain key that disagrees with a fresh derivation", name)
+			t.Errorf("attempt %d: %q has a chain key that disagrees with a fresh derivation", attempt, name)
 		}
 	}
 }
