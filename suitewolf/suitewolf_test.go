@@ -846,3 +846,104 @@ func TestAESGCMInPlace(t *testing.T) {
 		}
 	})
 }
+
+// TestHashSumContracts states, per type, whether Sum may be called twice.
+//
+// Three of the four here meet hash.Hash's contract that Sum "does not change
+// the underlying hash state". hmacHash cannot: wolfCrypt's Final consumes the
+// context, wolfSSL's wc_HmacCopy is not exposed by the pinned go-wolfssl, and
+// a Go-side struct copy would share the sub-pointers wc_HmacCopy deep copies
+// to avoid a double free. Its deviation is therefore LOUD -- a second Sum or a
+// later Write latches an error -- rather than silently returning a different
+// MAC, which is what it did before.
+func TestHashSumContracts(t *testing.T) {
+	msg := []byte("a message to hash twice")
+
+	t.Run("sha256Hash snapshots, so Sum repeats", func(t *testing.T) {
+		h := NewSHA256()
+		if _, err := h.Write(msg); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		first := h.Sum(nil)
+		if second := h.Sum(nil); !bytes.Equal(first, second) {
+			t.Fatalf("Sum gave %x then %x", first, second)
+		}
+		if _, err := h.Write([]byte("more")); err != nil {
+			t.Fatalf("Write after Sum: %v", err)
+		}
+		if extended := h.Sum(nil); bytes.Equal(extended, first) {
+			t.Fatal("a Write after Sum did not reach the digest")
+		}
+	})
+
+	t.Run("sha384Hash buffers, so Sum repeats", func(t *testing.T) {
+		h := NewSHA384()
+		if _, err := h.Write(msg); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		first := h.Sum(nil)
+		if second := h.Sum(nil); !bytes.Equal(first, second) {
+			t.Fatalf("Sum gave %x then %x", first, second)
+		}
+	})
+
+	t.Run("hmacHash refuses a second Sum instead of answering differently", func(t *testing.T) {
+		h, err := newHMAC(wolfSSL.WC_SHA256, sha256Size)([]byte("a key"))
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		defer h.(*hmacHash).Close()
+		if _, err := h.Write(msg); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		first := h.Sum(nil)
+
+		second := h.Sum(nil)
+		hm := h.(*hmacHash)
+		if hm.Err() == nil {
+			t.Fatalf("a second Sum returned %x and reported no error", second)
+		}
+		if bytes.Equal(second, first) {
+			t.Fatal("the second Sum returned the real MAC, so the refusal did not happen")
+		}
+	})
+
+	t.Run("hmacHash refuses a Write after Sum instead of swallowing it", func(t *testing.T) {
+		h, err := newHMAC(wolfSSL.WC_SHA256, sha256Size)([]byte("a key"))
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		defer h.(*hmacHash).Close()
+		if _, err := h.Write(msg); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = h.Sum(nil)
+		if _, err := h.Write([]byte("more")); err == nil {
+			t.Fatal("a Write after Sum reported success, as though it had been mixed in")
+		}
+	})
+
+	t.Run("Reset is the supported way to take a second message", func(t *testing.T) {
+		h, err := newHMAC(wolfSSL.WC_SHA256, sha256Size)([]byte("a key"))
+		if err != nil {
+			t.Fatalf("newHMAC: %v", err)
+		}
+		defer h.(*hmacHash).Close()
+		if _, err := h.Write(msg); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		first := h.Sum(nil)
+
+		h.Reset()
+		if _, err := h.Write(msg); err != nil {
+			t.Fatalf("Write after Reset: %v", err)
+		}
+		again := h.Sum(nil)
+		if hm := h.(*hmacHash); hm.Err() != nil {
+			t.Fatalf("after Reset: %v", hm.Err())
+		}
+		if !bytes.Equal(again, first) {
+			t.Fatalf("after Reset the same message gave %x, want %x", again, first)
+		}
+	})
+}

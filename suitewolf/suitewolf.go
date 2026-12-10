@@ -543,7 +543,10 @@ type hmacHash struct {
 	key      []byte
 	hashType int
 	size     int
-	err      error
+	// final records that Sum has run, so a second Sum or a later Write is
+	// refused instead of quietly answering with a different MAC.
+	final bool
+	err   error
 }
 
 var _ hash.Hash = (*hmacHash)(nil)
@@ -625,6 +628,12 @@ func (h *hmacHash) Write(p []byte) (int, error) {
 	if h.err != nil {
 		return 0, h.err
 	}
+	if h.final {
+		/* The context is consumed, so this could not be mixed in. Reporting
+		 * success would hand back a MAC over less than the caller wrote. */
+		h.err = fmt.Errorf("hmac was already finalised, use Reset for another message: %w", ErrWolfCrypt)
+		return 0, h.err
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -635,21 +644,42 @@ func (h *hmacHash) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Sum finalises the MAC.
+// Sum finalises the MAC. It may be called ONCE.
 //
-// wolfCrypt's Final consumes the context, so unlike a plain hash this cannot be
-// called twice or written to afterwards. The handshake's HKDF uses each HMAC
-// exactly once, which is the only pattern this supports; Reset starts a fresh
-// one from the same key.
+// This is the one type here that does not meet hash.Hash's documented
+// contract that Sum "does not change the underlying hash state", and it
+// cannot be made to. wolfCrypt's Final consumes the context, and the fix the
+// sibling types use is unavailable: wolfSSL has wc_HmacCopy, but the pinned
+// go-wolfssl does not expose it, and a Go-side struct copy would be WRONG --
+// wc_HmacCopy's own comment says a shallow copy shares sub-pointers (the msg
+// and W buffers) and it deep copies each hash context precisely to avoid a
+// double free. Buffering the input instead, as sha384Hash does, would put an
+// allocation proportional to the message on the mac1 path, which runs before
+// the rate limiter on every inbound handshake datagram.
+//
+// So the deviation is made LOUD rather than left silent. A second Sum, or a
+// Write after Sum, latches an error and returns zeros, which Err reports.
+// Previously both were accepted: the second Sum returned a different value
+// and the Write reported success as though it had been mixed in, so an
+// ordinary Sum/Write/Sum idiom produced a wrong MAC with nothing to say so.
+// For this type that is the HMAC the key derivation is built from.
+//
+// Reset starts a fresh MAC from the same key, which is the supported way to
+// take a second message.
 func (h *hmacHash) Sum(b []byte) []byte {
 	out := make([]byte, h.size)
 	if h.err != nil {
+		return append(b, out...)
+	}
+	if h.final {
+		h.err = fmt.Errorf("hmac was already finalised, use Reset for another message: %w", ErrWolfCrypt)
 		return append(b, out...)
 	}
 	if ret := wolfSSL.Wc_HmacFinal(h.ctx, out); ret != 0 {
 		h.err = wcErr("Wc_HmacFinal", ret)
 		return append(b, make([]byte, h.size)...)
 	}
+	h.final = true
 	return append(b, out...)
 }
 
@@ -662,6 +692,7 @@ func (h *hmacHash) Reset() {
 		return
 	}
 	h.err = nil
+	h.final = false
 	if ret := wolfSSL.Wc_HmacSetKey(h.ctx, h.hashType, h.key, len(h.key)); ret != 0 {
 		h.err = wcErr("Wc_HmacSetKey", ret)
 	}

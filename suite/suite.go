@@ -87,6 +87,18 @@ type KEX interface {
 
 // Suite is everything a handshake needs once the name is known.
 type Suite struct {
+	// ONE CONTRACT CAVEAT covering all three constructors below. hash.Hash
+	// documents Sum as not changing the underlying hash state, and every
+	// backend here meets that EXCEPT the wolfCrypt HMAC behind NewHMAC and
+	// NewMAC in the FIPS suites. wolfCrypt's Final consumes its context,
+	// wolfSSL's wc_HmacCopy is not exposed by the pinned go-wolfssl, and
+	// buffering the message instead would put an allocation proportional to
+	// the packet on the pre-rate-limiter mac1 path. So that one type refuses a
+	// second Sum, and a Write after Sum, by latching an error that HashErr
+	// reports; it does not answer with a different MAC. Call Reset to take
+	// another message under the same key. Construct, Write, Sum once is the
+	// pattern every caller in this tree uses.
+	//
 	// NewHash constructs the suite's hash. The KDF name selects it, since what
 	// the Noise handshake needs from "HKDF-SHA-256" is SHA-256 itself.
 	NewHash func() hash.Hash

@@ -313,22 +313,32 @@ func (h *blake2sHash) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Sum finalises the digest.
+// Sum appends the digest to b without disturbing the running hash, which is
+// what hash.Hash requires: "It does not change the underlying hash state."
 //
-// wolfCrypt's Final consumes the context, so this cannot be called twice or
-// written to afterwards, the same contract suitewolf's HMAC has. Every caller
-// here uses a hash once and then drops it or Resets it.
+// wolfCrypt's Final consumes the context, so a COPY is finalised. The copy is
+// a plain Go assignment because wolfSSL's Blake2s is pure value data -- a
+// blake2s_state of word32 h[8], t[2], f[2], a byte buffer, a length and a
+// flag, with no pointers anywhere (blake2-int.h) -- so there are no shared
+// sub-objects to deep copy and no second context to free. That is also why
+// this needs no wc_Blake2sCopy, which go-wolfssl does not expose.
+//
+// On failure it returns zeros, which a caller must not read as a digest: ask
+// Err.
 func (h *blake2sHash) Sum(b []byte) []byte {
 	out := make([]byte, h.size)
 	if h.err != nil {
-		/* A zero digest is a loud wrong answer rather than a quiet one. */
 		return append(b, out...)
 	}
-	if ret := wolfSSL.Wc_Blake2sFinal(&h.state, out, h.size); ret != 0 {
+	if !h.inited {
+		h.err = fmt.Errorf("blake2s was never initialised: %w", ErrWolfCrypt)
+		return append(b, out...)
+	}
+	snapshot := h.state
+	if ret := wolfSSL.Wc_Blake2sFinal(&snapshot, out, h.size); ret != 0 {
 		h.err = wcErr("Wc_Blake2sFinal", ret)
 		return append(b, make([]byte, h.size)...)
 	}
-	h.inited = false
 	return append(b, out...)
 }
 
@@ -439,28 +449,30 @@ func (h *blake2sHMAC) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Sum finalises the inner hash and runs the outer one.
+// Sum appends the MAC to b without disturbing the running hash, which is what
+// hash.Hash requires. The inner context is snapshotted by value for the same
+// reason blake2sHash does it: wolfSSL's Blake2s holds no pointers, so an
+// assignment is a complete copy.
 //
-// Like the other wolfCrypt-backed hashes here it consumes the context, so it
-// cannot be called twice or written to afterwards. On any failure it returns
-// zeros, which a caller must not read as a digest: interrogate Err.
+// On any failure it returns zeros, which a caller must not read as a digest:
+// interrogate Err.
 func (h *blake2sHMAC) Sum(b []byte) []byte {
 	out := make([]byte, blake2sHashSize)
 	if h.err != nil {
 		return append(b, out...)
 	}
 	if !h.inited {
-		h.err = fmt.Errorf("hmac-blake2s was already finalised: %w", ErrWolfCrypt)
+		h.err = fmt.Errorf("hmac-blake2s was never initialised: %w", ErrWolfCrypt)
 		return append(b, out...)
 	}
 
 	var inner [blake2sHashSize]byte
 	defer wcadapt.Zero(inner[:])
-	if ret := wolfSSL.Wc_Blake2sFinal(&h.state, inner[:], blake2sHashSize); ret != 0 {
+	innerState := h.state
+	if ret := wolfSSL.Wc_Blake2sFinal(&innerState, inner[:], blake2sHashSize); ret != 0 {
 		h.err = wcErr("Wc_Blake2sFinal", ret)
 		return append(b, out...)
 	}
-	h.inited = false
 
 	var st wolfSSL.Blake2s
 	if ret := wolfSSL.Wc_InitBlake2s(&st, blake2sHashSize); ret != 0 {

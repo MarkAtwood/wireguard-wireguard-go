@@ -520,7 +520,11 @@ func TestBLAKE2sHMACStreams(t *testing.T) {
 		}
 	})
 
-	t.Run("a second Sum is refused rather than wrong", func(t *testing.T) {
+	// hash.Hash requires that Sum "does not change the underlying hash
+	// state". This type snapshots the inner context rather than consuming it,
+	// so Sum is repeatable and a Write afterwards extends the message, which
+	// is the ordinary stdlib idiom a caller is entitled to use.
+	t.Run("Sum does not disturb the running hash", func(t *testing.T) {
 		h, err := NewBLAKE2sHMAC(key)
 		if err != nil {
 			t.Fatalf("NewBLAKE2sHMAC: %v", err)
@@ -528,19 +532,24 @@ func TestBLAKE2sHMACStreams(t *testing.T) {
 		if _, err := h.Write([]byte(katMessage)); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
-		_ = h.Sum(nil)
-		second := h.Sum(nil)
-		hm, ok := h.(*blake2sHMAC)
-		if !ok {
-			t.Fatal("not a blake2sHMAC")
+		first := h.Sum(nil)
+		if !bytes.Equal(first, want) {
+			t.Fatalf("first Sum gave %x, oracle %x", first, want)
 		}
-		if hm.Err() == nil {
-			t.Fatalf("a second Sum returned %x and reported no error", second)
+		if second := h.Sum(nil); !bytes.Equal(second, first) {
+			t.Fatalf("a second Sum gave %x, first gave %x", second, first)
 		}
-		for i, b := range second {
-			if b != 0 {
-				t.Fatalf("byte %d of the refused digest is %#x, want cleared", i, b)
-			}
+		if hm := h.(*blake2sHMAC); hm.Err() != nil {
+			t.Fatalf("Sum twice reported %v", hm.Err())
+		}
+
+		// Writing after Sum must extend the message rather than be swallowed
+		// or refused, so the MAC changes.
+		if _, err := h.Write([]byte("more")); err != nil {
+			t.Fatalf("Write after Sum: %v", err)
+		}
+		if extended := h.Sum(nil); bytes.Equal(extended, first) {
+			t.Fatal("a Write after Sum did not reach the MAC")
 		}
 	})
 }
@@ -618,4 +627,40 @@ func TestChaChaPolyInPlace(t *testing.T) {
 			t.Fatal("the plaintext is readable in the buffer after a failed open")
 		}
 	})
+}
+
+// TestBLAKE2sHashSumDoesNotConsume covers the hash.Hash contract that Sum
+// "does not change the underlying hash state". This type finalises a value
+// copy of wolfSSL's Blake2s, which holds no pointers, so the copy is complete.
+//
+// Before the fix Sum consumed the context and cleared inited, so a second Sum
+// returned a different digest and a Write afterwards failed.
+func TestBLAKE2sHashSumDoesNotConsume(t *testing.T) {
+	h := NewBLAKE2s256()
+	if _, err := h.Write([]byte(katMessage)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	want := unhex(t, katBLAKE2s256)
+
+	first := h.Sum(nil)
+	if !bytes.Equal(first, want) {
+		t.Fatalf("first Sum gave %x, oracle %x", first, want)
+	}
+	if second := h.Sum(nil); !bytes.Equal(second, first) {
+		t.Fatalf("a second Sum gave %x, first gave %x", second, first)
+	}
+
+	// Sum into a non-empty b must append, not overwrite.
+	prefix := []byte("KEEP")
+	if got := h.Sum(prefix); !bytes.HasPrefix(got, prefix) || !bytes.Equal(got[len(prefix):], want) {
+		t.Fatalf("Sum(prefix) gave %x", got)
+	}
+
+	// And the running hash must still be extendable.
+	if _, err := h.Write([]byte("more")); err != nil {
+		t.Fatalf("Write after Sum: %v", err)
+	}
+	if extended := h.Sum(nil); bytes.Equal(extended, first) {
+		t.Fatal("a Write after Sum did not reach the digest")
+	}
 }
