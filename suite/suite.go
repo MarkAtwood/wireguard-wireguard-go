@@ -414,3 +414,30 @@ func (r *Registry) Len() int {
 	defer r.mu.RUnlock()
 	return len(r.byName)
 }
+
+// ErrHash is implemented by a hash.Hash whose primitive can fail.
+//
+// hash.Hash.Sum has no error return, so a backend over a fallible primitive
+// has nowhere to report one. Every such backend here returns a zero digest and
+// records the reason; this is how a caller retrieves it.
+type ErrHash interface {
+	// Err returns the failure that Sum could not report, or nil.
+	Err() error
+}
+
+// HashErr reports a failure the hash could not return from Sum.
+//
+// It is nil for a backend with no fallible primitive, such as the pure-Go
+// ones, which do not implement ErrHash.
+//
+// EVERY caller that consumes a digest must check this. A zero digest is not
+// self-evidently wrong: deriving from one yields all-zero session keys that
+// both peers agree on, so traffic flows with no confidentiality at all, and a
+// zero transcript hash stops binding the ephemeral, the static and the
+// timestamp. Neither is visible without asking.
+func HashErr(h hash.Hash) error {
+	if e, ok := h.(ErrHash); ok {
+		return e.Err()
+	}
+	return nil
+}

@@ -3,6 +3,7 @@ package suitewolfstock
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -455,4 +456,91 @@ func TestRegisterResolvesTheStockSuite(t *testing.T) {
 	if got := handshake.NonceSize(); got != 12 {
 		t.Errorf("handshake nonce %d bytes, want 12", got)
 	}
+}
+
+// TestBLAKE2sHMACStreams covers the rewrite from buffer-then-hash to a
+// streamed inner hash. Splitting the message must not change the MAC, and the
+// oracle is the single-Write value the external vector already pins.
+func TestBLAKE2sHMACStreams(t *testing.T) {
+	key := unhex(t, katHMACKey)
+	want := unhex(t, katBLAKE2sHMAC)
+
+	one, err := NewBLAKE2sHMAC(key)
+	if err != nil {
+		t.Fatalf("NewBLAKE2sHMAC: %v", err)
+	}
+	if _, err := one.Write([]byte(katMessage)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got := one.Sum(nil); !bytes.Equal(got, want) {
+		t.Fatalf("one write gave %x, oracle %x", got, want)
+	}
+
+	// Every split of the same message, including empty writes, must agree.
+	for _, at := range []int{0, 1, 31, 32, 63, 64, 65} {
+		m := []byte(katMessage)
+		if at > len(m) {
+			continue
+		}
+		t.Run(fmt.Sprintf("split_at_%d", at), func(t *testing.T) {
+			h, err := NewBLAKE2sHMAC(key)
+			if err != nil {
+				t.Fatalf("NewBLAKE2sHMAC: %v", err)
+			}
+			if _, err := h.Write(m[:at]); err != nil {
+				t.Fatalf("Write head: %v", err)
+			}
+			if _, err := h.Write(nil); err != nil {
+				t.Fatalf("Write empty: %v", err)
+			}
+			if _, err := h.Write(m[at:]); err != nil {
+				t.Fatalf("Write tail: %v", err)
+			}
+			if got := h.Sum(nil); !bytes.Equal(got, want) {
+				t.Fatalf("split at %d gave %x, oracle %x", at, got, want)
+			}
+		})
+	}
+
+	t.Run("Reset reuses the key for a second message", func(t *testing.T) {
+		h, err := NewBLAKE2sHMAC(key)
+		if err != nil {
+			t.Fatalf("NewBLAKE2sHMAC: %v", err)
+		}
+		if _, err := h.Write([]byte("discarded")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = h.Sum(nil)
+		h.Reset()
+		if _, err := h.Write([]byte(katMessage)); err != nil {
+			t.Fatalf("Write after Reset: %v", err)
+		}
+		if got := h.Sum(nil); !bytes.Equal(got, want) {
+			t.Fatalf("after Reset gave %x, oracle %x", got, want)
+		}
+	})
+
+	t.Run("a second Sum is refused rather than wrong", func(t *testing.T) {
+		h, err := NewBLAKE2sHMAC(key)
+		if err != nil {
+			t.Fatalf("NewBLAKE2sHMAC: %v", err)
+		}
+		if _, err := h.Write([]byte(katMessage)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = h.Sum(nil)
+		second := h.Sum(nil)
+		hm, ok := h.(*blake2sHMAC)
+		if !ok {
+			t.Fatal("not a blake2sHMAC")
+		}
+		if hm.Err() == nil {
+			t.Fatalf("a second Sum returned %x and reported no error", second)
+		}
+		for i, b := range second {
+			if b != 0 {
+				t.Fatalf("byte %d of the refused digest is %#x, want cleared", i, b)
+			}
+		}
+	})
 }

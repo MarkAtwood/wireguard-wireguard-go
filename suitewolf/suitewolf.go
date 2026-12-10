@@ -191,6 +191,9 @@ func (h *sha256Hash) Reset() {
 	}
 }
 
+// Err reports a failure that Sum could not.
+func (h *sha256Hash) Err() error { return h.err }
+
 func (h *sha256Hash) Size() int      { return sha256Size }
 func (h *sha256Hash) BlockSize() int { return sha256BlockSize }
 
@@ -483,6 +486,7 @@ func (k P256) SharedSecret(priv, peerPub []byte) ([]byte, error) {
 // context, or have go-wolfssl expose an allocator as it does for Aes.
 type sha384Hash struct {
 	buf []byte
+	err error
 }
 
 var _ hash.Hash = (*sha384Hash)(nil)
@@ -497,16 +501,31 @@ func (h *sha384Hash) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// Sum hashes the buffered input.
+//
+// On failure it returns zeros, which a caller must not read as a digest: the
+// failure is reported by Err, because hash.Hash has no error return. A wolfSSL
+// built without SHA-384 returns NOT_COMPILED_IN from every call here, so this
+// is a reachable path and not a theoretical one.
 func (h *sha384Hash) Sum(b []byte) []byte {
 	out := make([]byte, sha384Size)
+	if h.err != nil {
+		return append(b, out...)
+	}
 	if ret := wolfSSL.Wc_Sha384Hash(h.buf, len(h.buf), out); ret != 0 {
-		/* A zero digest is a loud wrong answer rather than a quiet one. */
+		h.err = wcErr("Wc_Sha384Hash", ret)
 		return append(b, make([]byte, sha384Size)...)
 	}
 	return append(b, out...)
 }
 
-func (h *sha384Hash) Reset()         { h.buf = nil }
+// Err reports a failure that Sum could not.
+func (h *sha384Hash) Err() error { return h.err }
+
+func (h *sha384Hash) Reset() {
+	h.buf = nil
+	h.err = nil
+}
 func (h *sha384Hash) Size() int      { return sha384Size }
 func (h *sha384Hash) BlockSize() int { return sha384BlockSize }
 
@@ -650,6 +669,9 @@ func (h *hmacHash) Reset() {
 		h.err = wcErr("Wc_HmacSetKey", ret)
 	}
 }
+
+// Err reports a failure that Sum could not.
+func (h *hmacHash) Err() error { return h.err }
 
 func (h *hmacHash) Size() int { return h.size }
 

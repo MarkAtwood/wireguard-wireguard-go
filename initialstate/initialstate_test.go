@@ -335,3 +335,38 @@ func TestCacheConcurrentReads(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// failingHash is a hash.Hash whose primitive failed: Sum returns zeros and
+// reports nothing, the reason being available only from Err. That is how the
+// wolfCrypt backends behave, and a wolfSSL built without SHA-384 returns
+// NOT_COMPILED_IN from every call, so it is a reachable state.
+type failingHash struct{ size int }
+
+func (f *failingHash) Write(p []byte) (int, error) { return len(p), nil }
+func (f *failingHash) Sum(b []byte) []byte         { return append(b, make([]byte, f.size)...) }
+func (f *failingHash) Reset()                      {}
+func (f *failingHash) Size() int                   { return f.size }
+func (f *failingHash) BlockSize() int              { return 64 }
+func (f *failingHash) Err() error                  { return errFailingPrimitive }
+
+var errFailingPrimitive = errors.New("the primitive is not compiled in")
+
+// TestDeriveRefusesAFailedHash is the regression guard for a suite being
+// accepted with an all-zero ChainKey. Before the fix Derive ignored both the
+// write errors and the unreportable Sum failure, so the state was built from
+// zeros and nothing logged it.
+func TestDeriveRefusesAFailedHash(t *testing.T) {
+	newFailing := func() hash.Hash { return &failingHash{size: 48} }
+
+	st, err := Derive(newFailing, []byte("Noise_IKpsk2_TEST"), []byte("identifier"))
+	if err == nil {
+		t.Fatalf("Derive accepted a failed hash and returned ChainKey %x, Hash %x",
+			st.ChainKey, st.Hash)
+	}
+	if !errors.Is(err, errFailingPrimitive) {
+		t.Fatalf("error %v does not wrap the backend failure", err)
+	}
+	if st.ChainKey != nil || st.Hash != nil {
+		t.Fatalf("Derive returned state alongside an error: %+v", st)
+	}
+}

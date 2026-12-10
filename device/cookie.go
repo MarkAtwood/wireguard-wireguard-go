@@ -138,7 +138,14 @@ func cookieLabelHash(s *suite.Suite, label string, pk NoisePublicKey) ([]byte, e
 	if _, err := h.Write(pk.Bytes()); err != nil {
 		return nil, fmt.Errorf("hashing the static key under %q: %w", label, err)
 	}
-	return h.Sum(nil), nil
+	out := h.Sum(nil)
+	// A failed digest here is a zero cookie or mac1 key, which both peers
+	// would compute identically, so the MAC would verify and the flood
+	// mitigation would be keyed with a constant.
+	if err := suite.HashErr(h); err != nil {
+		return nil, fmt.Errorf("finalising the %q hash: %w", label, err)
+	}
+	return out, nil
 }
 
 // suiteMAC computes the suite's keyed MAC over in.
@@ -160,7 +167,11 @@ func suiteMAC(s *suite.Suite, key, in []byte) ([]byte, error) {
 	if _, err := h.Write(in); err != nil {
 		return nil, fmt.Errorf("updating the cookie mac: %w", err)
 	}
-	return h.Sum(nil), nil
+	out := h.Sum(nil)
+	if err := suite.HashErr(h); err != nil {
+		return nil, fmt.Errorf("finalising the cookie mac: %w", err)
+	}
+	return out, nil
 }
 
 // fieldMAC computes the MAC that fills a mac1 or mac2 field of size bytes.

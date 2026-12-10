@@ -197,6 +197,13 @@ func mixHash(newHash func() hash.Hash, dst, h, data []byte) error {
 		return fmt.Errorf("mixHash: %w", err)
 	}
 	out := hh.Sum(nil)
+	// A length check does not catch a failed digest, because zeros are the
+	// right length. An unreported failure here freezes the transcript hash at
+	// a constant, so it stops binding the ephemeral, the static and the
+	// timestamp, and the handshake still completes.
+	if err := suite.HashErr(hh); err != nil {
+		return fmt.Errorf("mixHash: %w", err)
+	}
 	if len(out) < len(dst) {
 		return fmt.Errorf("mixHash produced %d bytes, need %d: %w", len(out), len(dst), errKeySize)
 	}

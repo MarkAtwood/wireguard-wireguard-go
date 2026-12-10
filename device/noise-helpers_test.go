@@ -6,6 +6,7 @@
 package device
 
 import (
+	"crypto/sha256"
 	"errors"
 	"hash"
 	"testing"
@@ -117,4 +118,95 @@ type countingCloser struct {
 func (c *countingCloser) Close() error {
 	*c.closed++
 	return nil
+}
+
+// errBackendFailed stands in for a wolfCrypt return code.
+var errBackendFailed = errors.New("the primitive is not compiled in")
+
+// failingHash behaves exactly as the wolfCrypt-backed hashes do when their
+// primitive fails: Sum returns a correctly sized digest of zeros and reports
+// nothing, because hash.Hash has no error return, and the reason is available
+// only from Err.
+//
+// This is not hypothetical. A wolfSSL built without SHA-384 returns
+// NOT_COMPILED_IN from every call, which device/backend_stockinterop.go
+// already documents.
+type failingHash struct{ size int }
+
+func (f *failingHash) Write(p []byte) (int, error) { return len(p), nil }
+func (f *failingHash) Sum(b []byte) []byte         { return append(b, make([]byte, f.size)...) }
+func (f *failingHash) Reset()                      {}
+func (f *failingHash) Size() int                   { return f.size }
+func (f *failingHash) BlockSize() int              { return 64 }
+func (f *failingHash) Err() error                  { return errBackendFailed }
+
+// TestFailedDigestIsNotTakenAsKeyMaterial is the regression guard for the
+// silent all-zero key. Before the fix every one of these produced zeros and
+// reported success, so the handshake completed with all-zero session keys that
+// both peers agreed on.
+func TestFailedDigestIsNotTakenAsKeyMaterial(t *testing.T) {
+	newFailing := func() hash.Hash { return &failingHash{size: 32} }
+	newFailingHMAC := func(key []byte) (hash.Hash, error) { return &failingHash{size: 32}, nil }
+
+	var t0, t1, t2 [32]byte
+	key := []byte("key")
+	input := []byte("input")
+
+	t.Run("hmacSum", func(t *testing.T) {
+		out, err := hmacSum(newFailingHMAC, key, input)
+		if err == nil {
+			t.Fatalf("hmacSum returned %x and no error", out)
+		}
+		if !errors.Is(err, errBackendFailed) {
+			t.Fatalf("error %v does not wrap the backend failure", err)
+		}
+	})
+
+	t.Run("KDF1", func(t *testing.T) {
+		if err := KDF1(newFailingHMAC, t0[:], key, input); err == nil {
+			t.Fatalf("KDF1 succeeded, t0 = %x", t0)
+		}
+	})
+	t.Run("KDF2", func(t *testing.T) {
+		if err := KDF2(newFailingHMAC, t0[:], t1[:], key, input); err == nil {
+			t.Fatalf("KDF2 succeeded, t0 = %x t1 = %x", t0, t1)
+		}
+	})
+	t.Run("KDF3", func(t *testing.T) {
+		if err := KDF3(newFailingHMAC, t0[:], t1[:], t2[:], key, input); err == nil {
+			t.Fatalf("KDF3 succeeded, t0 = %x t1 = %x t2 = %x", t0, t1, t2)
+		}
+	})
+
+	t.Run("mixHash", func(t *testing.T) {
+		var dst [32]byte
+		err := mixHash(newFailing, dst[:], []byte("transcript"), []byte("data"))
+		if err == nil {
+			t.Fatalf("mixHash succeeded and froze the transcript at %x", dst)
+		}
+		if !errors.Is(err, errBackendFailed) {
+			t.Fatalf("error %v does not wrap the backend failure", err)
+		}
+	})
+
+	t.Run("a working wolfCrypt backend is still accepted", func(t *testing.T) {
+		// testHMAC is the real suitewolf backend, which does implement Err.
+		// It must report nil, or the check would reject every handshake.
+		out, err := hmacSum(testHMAC(), key, input)
+		if err != nil {
+			t.Fatalf("a working backend was rejected: %v", err)
+		}
+		if len(out) == 0 {
+			t.Fatal("a working backend produced nothing")
+		}
+	})
+
+	t.Run("a hash with no Err method at all is accepted", func(t *testing.T) {
+		// The pure-Go backends have no fallible primitive and so do not
+		// implement the interface. Absence must not read as failure.
+		noErr := func(key []byte) (hash.Hash, error) { return &plainHash{Hash: sha256.New()}, nil }
+		if _, err := hmacSum(noErr, key, input); err != nil {
+			t.Fatalf("a backend without an Err method was rejected: %v", err)
+		}
+	})
 }

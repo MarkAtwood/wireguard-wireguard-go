@@ -69,18 +69,39 @@ func Derive(newHash func() hash.Hash, name, identifier []byte) (State, error) {
 		return State{}, fmt.Errorf("deriving for name %q: %w", name, ErrEmptyIdentifier)
 	}
 
+	// Every write and every finalisation is checked. A backend over a
+	// fallible primitive reports a failure through suite.HashErr rather than
+	// from Sum, which has no error return, and an unchecked failure here is
+	// an accepted suite whose ChainKey is all zeros: a wolfSSL built without
+	// SHA-384 returns NOT_COMPILED_IN from every call, so this is reachable.
 	h := newHash()
 	if h == nil {
 		return State{}, ErrNilHash
 	}
-	h.Write(name)
+	if _, err := h.Write(name); err != nil {
+		return State{}, fmt.Errorf("hashing name %q: %w", name, err)
+	}
 	chainKey := h.Sum(nil)
+	if err := hashErr(h); err != nil {
+		return State{}, fmt.Errorf("deriving the chain key for %q: %w", name, err)
+	}
 
 	h = newHash()
-	h.Write(chainKey)
-	h.Write(identifier)
+	if h == nil {
+		return State{}, ErrNilHash
+	}
+	if _, err := h.Write(chainKey); err != nil {
+		return State{}, fmt.Errorf("hashing the chain key for %q: %w", name, err)
+	}
+	if _, err := h.Write(identifier); err != nil {
+		return State{}, fmt.Errorf("hashing the identifier for %q: %w", name, err)
+	}
+	opening := h.Sum(nil)
+	if err := hashErr(h); err != nil {
+		return State{}, fmt.Errorf("deriving the opening hash for %q: %w", name, err)
+	}
 
-	return State{ChainKey: chainKey, Hash: h.Sum(nil)}, nil
+	return State{ChainKey: chainKey, Hash: opening}, nil
 }
 
 // Cache holds the initial state for every suite a device accepts, keyed by
@@ -135,4 +156,21 @@ func (c *Cache) Len() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.byName)
+}
+
+// errHash is a hash.Hash whose primitive can fail. suite.HashErr is the
+// canonical version and carries the full explanation; it cannot be used here
+// because suite imports this package, so the interface is declared at the
+// point of consumption instead, which is where Go wants it anyway.
+type errHash interface {
+	Err() error
+}
+
+// hashErr reports a failure the hash could not return from Sum. It is nil for
+// a backend with no fallible primitive, such as the pure-Go ones.
+func hashErr(h hash.Hash) error {
+	if e, ok := h.(errHash); ok {
+		return e.Err()
+	}
+	return nil
 }

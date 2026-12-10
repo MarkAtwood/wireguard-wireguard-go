@@ -118,7 +118,15 @@ func hmacSum(newHMAC hmacFunc, key []byte, ins ...[]byte) ([]byte, error) {
 			return nil, fmt.Errorf("hmac update: %w", err)
 		}
 	}
-	return h.Sum(nil), nil
+	out := h.Sum(nil)
+	// Sum cannot report a failure, so ask. Without this a failed finalisation
+	// returns zeros that the KDF treats as a pseudorandom key: prk becomes
+	// zeros, every expansion of it becomes a constant, and the handshake
+	// completes with all-zero session keys that both peers agree on.
+	if err := suite.HashErr(h); err != nil {
+		return nil, fmt.Errorf("hmac finalise: %w", err)
+	}
+	return out, nil
 }
 
 // fillLeading copies the leading len(dst) bytes of a full-length hmac output,

@@ -332,20 +332,43 @@ func (h *blake2sHash) Sum(b []byte) []byte {
 	return append(b, out...)
 }
 
+// Err reports a failure that Sum could not.
+func (h *blake2sHash) Err() error { return h.err }
+
 func (h *blake2sHash) Size() int      { return h.size }
 func (h *blake2sHash) BlockSize() int { return blake2sBlockSize }
 
-// blake2sHMAC adapts HMAC-BLAKE2s to hash.Hash by buffering the message.
+// zero overwrites a buffer that held key material or an intermediate digest.
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+// blake2sHMAC is HMAC-BLAKE2s, streamed, over wolfCrypt's BLAKE2s.
 //
-// ponytail: go-wolfssl offers only a one-shot Wc_Blake2s_HMAC, so the message
-// is accumulated and hashed at Sum. Ceiling: memory grows with the input.
-// That is acceptable here because this constructor serves the key derivation
-// only, where every input is a hash length plus at most one byte, and the MAC
-// fields go through NewBLAKE2s128MAC, which streams. Upgrade path: go-wolfssl
-// exposing wc_Blake2sHmacInit/Update/Final, which wolfCrypt already has.
+// It does NOT use go-wolfssl's Wc_Blake2s_HMAC, and that is the point. That
+// helper returns nothing: it zeroes its output buffer on entry and returns
+// early on each of its six internal failures, so a caller cannot tell a real
+// digest from a failed one and the failure presents as an all-zero MAC. A
+// derivation built on that silently produces all-zero session keys, which is
+// precisely what jd8h.2 was about. Wc_InitBlake2s, Wc_Blake2sUpdate and
+// Wc_Blake2sFinal each return a status, so building the construction here
+// means every step is checked and Err reports what failed.
+//
+// Streaming also retires the buffering this type used to do, and with it the
+// ponytail ceiling that memory grew with the input: the message now goes
+// straight into the inner hash as it arrives.
+//
+// The construction is RFC 2104 over BLAKE2s with its 64-byte block: a key
+// longer than the block is replaced by its own digest, a shorter one is zero
+// padded, and the digest is BLAKE2s(opad || BLAKE2s(ipad || message)).
 type blake2sHMAC struct {
-	key []byte
-	buf []byte
+	// key is the block-sized key, zero padded, before the pad XOR.
+	key    [blake2sBlockSize]byte
+	state  wolfSSL.Blake2s
+	inited bool
+	err    error
 }
 
 var _ hash.Hash = (*blake2sHMAC)(nil)
@@ -355,23 +378,127 @@ func NewBLAKE2sHMAC(key []byte) (hash.Hash, error) {
 	if len(key) == 0 {
 		return nil, fmt.Errorf("hmac key is empty: %w", ErrKeySize)
 	}
-	owned := make([]byte, len(key))
-	copy(owned, key)
-	return &blake2sHMAC{key: owned}, nil
+	h := &blake2sHMAC{}
+	if len(key) > blake2sBlockSize {
+		// RFC 2104: a key longer than the block is replaced by its digest.
+		// Unreachable from this suite, whose keys are all one hash wide, but
+		// a wrong answer rather than an error if it ever is reached.
+		var sum [blake2sHashSize]byte
+		var st wolfSSL.Blake2s
+		if ret := wolfSSL.Wc_InitBlake2s(&st, blake2sHashSize); ret != 0 {
+			return nil, wcErr("Wc_InitBlake2s", ret)
+		}
+		if ret := wolfSSL.Wc_Blake2sUpdate(&st, key, len(key)); ret != 0 {
+			return nil, wcErr("Wc_Blake2sUpdate", ret)
+		}
+		if ret := wolfSSL.Wc_Blake2sFinal(&st, sum[:], blake2sHashSize); ret != 0 {
+			return nil, wcErr("Wc_Blake2sFinal", ret)
+		}
+		copy(h.key[:], sum[:])
+		zero(sum[:])
+	} else {
+		copy(h.key[:], key)
+	}
+	h.Reset()
+	if h.err != nil {
+		return nil, h.err
+	}
+	return h, nil
+}
+
+// Reset restarts the inner hash over ipad, so the value can take another
+// message under the same key.
+func (h *blake2sHMAC) Reset() {
+	h.err = nil
+	h.inited = false
+	h.state = wolfSSL.Blake2s{}
+	if ret := wolfSSL.Wc_InitBlake2s(&h.state, blake2sHashSize); ret != 0 {
+		h.err = wcErr("Wc_InitBlake2s", ret)
+		return
+	}
+	var ipad [blake2sBlockSize]byte
+	defer zero(ipad[:])
+	for i, b := range h.key {
+		ipad[i] = b ^ 0x36
+	}
+	if ret := wolfSSL.Wc_Blake2sUpdate(&h.state, ipad[:], len(ipad)); ret != 0 {
+		h.err = wcErr("Wc_Blake2sUpdate", ret)
+		return
+	}
+	h.inited = true
 }
 
 func (h *blake2sHMAC) Write(p []byte) (int, error) {
-	h.buf = append(h.buf, p...)
+	if h.err != nil {
+		return 0, h.err
+	}
+	if !h.inited {
+		h.err = fmt.Errorf("hmac-blake2s was never initialised: %w", ErrWolfCrypt)
+		return 0, h.err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if ret := wolfSSL.Wc_Blake2sUpdate(&h.state, p, len(p)); ret != 0 {
+		h.err = wcErr("Wc_Blake2sUpdate", ret)
+		return 0, h.err
+	}
 	return len(p), nil
 }
 
+// Sum finalises the inner hash and runs the outer one.
+//
+// Like the other wolfCrypt-backed hashes here it consumes the context, so it
+// cannot be called twice or written to afterwards. On any failure it returns
+// zeros, which a caller must not read as a digest: interrogate Err.
 func (h *blake2sHMAC) Sum(b []byte) []byte {
 	out := make([]byte, blake2sHashSize)
-	wolfSSL.Wc_Blake2s_HMAC(out, h.buf, h.key, blake2sHashSize)
+	if h.err != nil {
+		return append(b, out...)
+	}
+	if !h.inited {
+		h.err = fmt.Errorf("hmac-blake2s was already finalised: %w", ErrWolfCrypt)
+		return append(b, out...)
+	}
+
+	var inner [blake2sHashSize]byte
+	defer zero(inner[:])
+	if ret := wolfSSL.Wc_Blake2sFinal(&h.state, inner[:], blake2sHashSize); ret != 0 {
+		h.err = wcErr("Wc_Blake2sFinal", ret)
+		return append(b, out...)
+	}
+	h.inited = false
+
+	var st wolfSSL.Blake2s
+	if ret := wolfSSL.Wc_InitBlake2s(&st, blake2sHashSize); ret != 0 {
+		h.err = wcErr("Wc_InitBlake2s", ret)
+		return append(b, out...)
+	}
+	var opad [blake2sBlockSize]byte
+	defer zero(opad[:])
+	for i, kb := range h.key {
+		opad[i] = kb ^ 0x5c
+	}
+	if ret := wolfSSL.Wc_Blake2sUpdate(&st, opad[:], len(opad)); ret != 0 {
+		h.err = wcErr("Wc_Blake2sUpdate", ret)
+		return append(b, out...)
+	}
+	if ret := wolfSSL.Wc_Blake2sUpdate(&st, inner[:], len(inner)); ret != 0 {
+		h.err = wcErr("Wc_Blake2sUpdate", ret)
+		return append(b, out...)
+	}
+	if ret := wolfSSL.Wc_Blake2sFinal(&st, out, blake2sHashSize); ret != 0 {
+		h.err = wcErr("Wc_Blake2sFinal", ret)
+		// out may hold a partial write, and a partial MAC must not escape.
+		zero(out)
+		return append(b, out...)
+	}
 	return append(b, out...)
 }
 
-func (h *blake2sHMAC) Reset()         { h.buf = nil }
+// Err reports a failure that Sum could not, hash.Hash having no error return.
+func (h *blake2sHMAC) Err() error { return h.err }
+
 func (h *blake2sHMAC) Size() int      { return blake2sHashSize }
 func (h *blake2sHMAC) BlockSize() int { return blake2sBlockSize }
 
