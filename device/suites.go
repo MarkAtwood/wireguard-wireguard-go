@@ -732,30 +732,6 @@ func (device *Device) acceptsCookieReplySize(n int) bool {
 	return false
 }
 
-// maxHandshakeSize is the largest handshake message any accepted suite puts on
-// the wire, which is what a receive buffer has to accommodate.
-//
-// For a named suite that is longer than the message its layout describes, since
-// the name and its length byte ride after the MACs. A buffer sized from the
-// layout alone would be one name short and would truncate every initiation of
-// the largest suite.
-func (device *Device) maxHandshakeSize() int {
-	device.suites.RLock()
-	defer device.suites.RUnlock()
-	max := 0
-	for n := range device.suites.initiationSizes {
-		if n > max {
-			max = n
-		}
-	}
-	for n := range device.suites.responseSizes {
-		if n > max {
-			max = n
-		}
-	}
-	return max
-}
-
 // suiteFor returns the suite a peer uses, and its layout.
 //
 // A peer without an explicitly configured suite uses the device's, which is how
@@ -978,21 +954,25 @@ func (peer *Peer) SetSuite(s *suite.Suite) error {
 	return nil
 }
 
-// suiteForInitiationSize returns the accepted suite whose initiation is n
-// bytes, and its layout.
+// suiteForInitiation resolves an inbound initiation to the accepted suite that
+// framed it, returning the suite, its layout and the message body with any
+// name tail removed.
 //
-// Both are returned because the receive path needs both: the layout to parse
-// the packet, and the suite to validate it. Resolving them separately would
-// let the two disagree.
+// The suite and the layout are returned together because the receive path
+// needs both, the layout to parse the packet and the suite to validate it, and
+// resolving them separately would let the two disagree.
 //
-// Length is a weak discriminator and this is deliberately the narrow version of
-// the problem. It is exactly equivalent to the single-constant equality check it
-// replaces while one suite is accepted, and it is correct whenever accepted
-// suites differ in message length, which the two real suites do, 246 against
-// 180. It cannot separate two accepted suites that share a length, for instance
-// AES-128-GCM against AES-256-GCM. Settling that is what carrying the handshake
-// name on the wire is for; until then, a device must not accept two suites of
-// equal length, and registration is where that would be enforced.
+// Resolution is BY NAME, not by length. The packet carries its suite's name
+// after the MACs, so two accepted named suites may share a length and be told
+// apart perfectly. The length gate that runs before this is a plausibility
+// check rather than a router.
+//
+// The exception is the frozen nameless pair, stock WireGuard's suite and the
+// deployed one, which carry no name and so are resolved by exact length.
+// accept() therefore refuses a nameless suite colliding with another nameless
+// one, and refuses either a named or a nameless suite whose framed length
+// equals an accepted nameless suite's -- in both directions, since that
+// relation is symmetric.
 func (device *Device) suiteForInitiation(packet []byte) (*suite.Suite, wire.Layout, []byte, bool) {
 	device.suites.RLock()
 	defer device.suites.RUnlock()

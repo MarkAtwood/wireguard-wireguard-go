@@ -125,7 +125,6 @@ func Parse(raw []byte) (Name, error) {
 		n      Name
 		field  int
 		start  = 1
-		seen   = 0
 		colons = 0
 	)
 	for i := 1; i < len(raw); i++ {
@@ -141,7 +140,6 @@ func Parse(raw []byte) (Name, error) {
 			n.bounds[field] = [2]int{start, i}
 			field++
 			start = i + 1
-			seen++
 		case !permitted(c):
 			return Name{}, fmt.Errorf("byte %#02x at offset %d: %w", c, i, ErrBadCharacter)
 		}

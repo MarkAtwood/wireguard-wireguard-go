@@ -51,43 +51,6 @@ func closeHash(h hash.Hash) {
 	}
 }
 
-func HMAC1(newHMAC hmacFunc, sum []byte, key, in0 []byte) error {
-	h, err := newHMAC(key)
-	if err != nil {
-		return fmt.Errorf("keying hmac: %w", err)
-	}
-	defer closeHash(h)
-	if _, err := h.Write(in0); err != nil {
-		return fmt.Errorf("hmac update: %w", err)
-	}
-	out := h.Sum(nil)
-	if len(out) < len(sum) {
-		return fmt.Errorf("hmac produced %d bytes, need %d: %w", len(out), len(sum), errKeySize)
-	}
-	copy(sum, out)
-	return nil
-}
-
-func HMAC2(newHMAC hmacFunc, sum []byte, key, in0, in1 []byte) error {
-	h, err := newHMAC(key)
-	if err != nil {
-		return fmt.Errorf("keying hmac: %w", err)
-	}
-	defer closeHash(h)
-	if _, err := h.Write(in0); err != nil {
-		return fmt.Errorf("hmac update: %w", err)
-	}
-	if _, err := h.Write(in1); err != nil {
-		return fmt.Errorf("hmac update: %w", err)
-	}
-	out := h.Sum(nil)
-	if len(out) < len(sum) {
-		return fmt.Errorf("hmac produced %d bytes, need %d: %w", len(out), len(sum), errKeySize)
-	}
-	copy(sum, out)
-	return nil
-}
-
 /* The KDFs below keep every value they chain on at the hash's own length and
  * copy only the leading bytes into the caller's buffers.
  *

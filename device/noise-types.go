@@ -226,12 +226,14 @@ func (key *NoisePrivateKey) FromHex(src string) (err error) {
 	return key.SetBytes(buf)
 }
 
-func (key *NoisePrivateKey) FromMaybeZeroHex(src string) (err error) {
-	err = key.FromHex(src)
-	if key.IsZero() {
-		return
-	}
-	return
+// FromMaybeZeroHex accepts the all-zero key that wg uses to mean "no key".
+//
+// It is a thin alias for FromHex. Upstream clamped Curve25519 scalars inside a
+// non-zero branch here; the clamp went with P-256 and the empty branch stayed,
+// returning the same value as the fall-through while costing an IsZero, which
+// allocates and runs a constant-time compare.
+func (key *NoisePrivateKey) FromMaybeZeroHex(src string) error {
+	return key.FromHex(src)
 }
 
 // clear zeroes the key material in place.

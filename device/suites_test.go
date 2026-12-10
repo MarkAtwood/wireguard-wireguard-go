@@ -653,3 +653,71 @@ func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
 		}
 	})
 }
+
+// maxHandshakeSize is the largest handshake message any accepted suite puts on
+// the wire.
+//
+// TEST-ONLY, and it lives here rather than in suites.go because nothing in
+// production calls it. Its doc comment used to claim it was "what a receive
+// buffer has to accommodate", which was never true: receive.go and pools.go
+// size their buffers from MaxMessageSize, a compile-time constant. A reader
+// believed a bound was enforced that was not, and the four tests that call
+// this proved nothing about the receive path.
+//
+// The quantity is still worth asserting, which TestEveryHandshakeFitsTheReceiveBuffer
+// below now does against the constant the receive path really uses. For a
+// named suite it exceeds the message its layout describes, since the name and
+// its length byte ride after the MACs, so a bound taken from the layout alone
+// would be one name short.
+func (device *Device) maxHandshakeSize() int {
+	device.suites.RLock()
+	defer device.suites.RUnlock()
+	max := 0
+	for n := range device.suites.initiationSizes {
+		if n > max {
+			max = n
+		}
+	}
+	for n := range device.suites.responseSizes {
+		if n > max {
+			max = n
+		}
+	}
+	return max
+}
+
+// TestEveryHandshakeFitsTheReceiveBuffer asserts the bound the deleted doc
+// comment merely asserted.
+//
+// The receive path sizes its buffers from MaxMessageSize rather than from the
+// accept set, so the safety of a large suite's handshake is a property of that
+// constant being generous rather than of anything checking. This checks it,
+// across every suite the build can resolve, including the framed length that
+// carries a name.
+func TestEveryHandshakeFitsTheReceiveBuffer(t *testing.T) {
+	registerOtherCurvesForTest(t)
+
+	device := randDevice(t)
+	defer device.Close()
+
+	for _, name := range []string{sha384SuiteName, legacyDynamicName} {
+		if _, err := device.AcceptSuite([]byte(name)); err != nil {
+			t.Logf("skipping %q: %v", name, err)
+		}
+	}
+
+	accepted, _ := device.suiteConfig()
+	if len(accepted) == 0 {
+		t.Fatal("no suites accepted, so this proves nothing")
+	}
+	got := device.maxHandshakeSize()
+	if got == 0 {
+		t.Fatal("the largest handshake size is zero")
+	}
+	if got > MaxMessageSize {
+		t.Errorf("the largest handshake across %v is %d bytes, over the %d byte receive buffer",
+			accepted, got, MaxMessageSize)
+	}
+	t.Logf("largest handshake across %d accepted suites: %d bytes, receive buffer %d",
+		len(accepted), got, MaxMessageSize)
+}

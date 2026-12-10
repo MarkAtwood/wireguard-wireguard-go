@@ -28,7 +28,6 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"sync"
 )
 
 // Errors reported when a suite's initial state cannot be derived. Each one
@@ -107,60 +106,6 @@ func Derive(newHash func() hash.Hash, name, identifier []byte) (State, error) {
 	}
 
 	return State{ChainKey: chainKey, Hash: opening}, nil
-}
-
-// Cache holds the initial state for every suite a device accepts, keyed by
-// handshake name.
-//
-// This is a precomputation cache keyed by a self-describing name, not a
-// registry: nothing here assigns or agrees an identifier, and two peers that
-// have never exchanged configuration still compute the same key from the same
-// name. Adding a suite is adding a name.
-//
-// A Cache is safe for concurrent use. Use NewCache; the zero value is not
-// ready, and a Cache must be passed by pointer because it carries a lock.
-type Cache struct {
-	mu     sync.RWMutex
-	byName map[string]State
-}
-
-// NewCache returns an empty Cache.
-func NewCache() *Cache {
-	return &Cache{byName: make(map[string]State)}
-}
-
-// Add derives the initial state for name and stores it, returning the derived
-// state. Adding the same name twice recomputes and overwrites, so a
-// configuration reload does not have to prune first.
-func (c *Cache) Add(newHash func() hash.Hash, name, identifier []byte) (State, error) {
-	st, err := Derive(newHash, name, identifier)
-	if err != nil {
-		return State{}, fmt.Errorf("adding suite to cache: %w", err)
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.byName[string(name)] = st
-	return st, nil
-}
-
-// Get returns the precomputed state for name.
-//
-// A miss means the device does not accept that suite, which is an ordinary
-// outcome on an unauthenticated path and not an error: a peer may offer
-// anything. Callers drop the handshake.
-func (c *Cache) Get(name []byte) (State, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	st, ok := c.byName[string(name)]
-	return st, ok
-}
-
-// Len is how many suites the Cache holds.
-func (c *Cache) Len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return len(c.byName)
 }
 
 // errHash is a hash.Hash whose primitive can fail. suite.HashErr is the

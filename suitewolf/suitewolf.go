@@ -495,11 +495,20 @@ func (k P256) SharedSecret(priv, peerPub []byte) ([]byte, error) {
 // SHA-384 context is shaped like a SHA-512 one, and holding it in Go memory
 // makes cgo reject the call with "Go pointer to unpinned Go pointer", which
 // streaming would require working around with runtime/cgo.Pinner or a
-// C-allocated context that go-wolfssl does not expose. Ceiling: memory grows
-// with the input, so this is only suitable for the short, one-shot hashing a
-// suite does at initialisation, which is the only place a suite's hash is used.
-// The handshake's own hashing does not come through here. Upgrade path: pin the
-// context, or have go-wolfssl expose an allocator as it does for Aes.
+// C-allocated context that go-wolfssl does not expose.
+//
+// CEILING, corrected: this IS on the handshake path, several times per
+// message. Suite.NewHash is what mixHash builds a fresh hash from, at every
+// transcript mix, including two inside ConsumeMessageInitiation before the
+// packet is authenticated. The note here used to say "the handshake's own
+// hashing does not come through here", which was wrong and was the written
+// justification for not doing the work below.
+//
+// The ceiling is not unbounded growth, because every input on that path is a
+// digest plus a field, 32 to 81 bytes. It is a fixed small allocation and a
+// one-shot cgo call per mix, on a per-packet path, which is a real cost and
+// not a cold one. Upgrade path: pin the context, or have go-wolfssl expose an
+// allocator as it does for Aes.
 type sha384Hash struct {
 	buf []byte
 	err error

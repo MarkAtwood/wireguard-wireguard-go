@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash"
-	"sync"
 	"testing"
 
 	"golang.org/x/crypto/blake2s"
@@ -219,122 +218,6 @@ func TestDeriveDoesNotAliasAcrossCalls(t *testing.T) {
 	if got := hex.EncodeToString(b.ChainKey); got != before {
 		t.Errorf("overwriting one state changed another: %s became %s", before, got)
 	}
-}
-
-func TestCacheRoundTrip(t *testing.T) {
-	c := NewCache()
-	if c.Len() != 0 {
-		t.Fatalf("new cache holds %d suites, want 0", c.Len())
-	}
-	if _, ok := c.Get([]byte(legacyFIPSName)); ok {
-		t.Error("empty cache reported a hit")
-	}
-
-	added, err := c.Add(newSHA256, []byte(legacyFIPSName), []byte(wolfGuardID))
-	if err != nil {
-		t.Fatalf("Add: %v", err)
-	}
-	if c.Len() != 1 {
-		t.Errorf("cache holds %d suites, want 1", c.Len())
-	}
-
-	got, ok := c.Get([]byte(legacyFIPSName))
-	if !ok {
-		t.Fatal("Get missed a suite that was just added")
-	}
-	if hex.EncodeToString(got.ChainKey) != hex.EncodeToString(added.ChainKey) {
-		t.Error("Get returned different state than Add")
-	}
-	want := mustDecode(t, "082dafe0b19fee706a69f2b95ca6e1369fabd5365f0e91622574735b7f24be48")
-	if hex.EncodeToString(got.ChainKey) != hex.EncodeToString(want) {
-		t.Errorf("cached ChainKey = %x, want %x", got.ChainKey, want)
-	}
-
-	if _, ok := c.Get([]byte(dynamicFIPSName)); ok {
-		t.Error("Get reported a hit for a suite never added")
-	}
-}
-
-// TestCacheHoldsSuitesIndependently covers the migration case the cache exists
-// for: two suites live at once, each resolvable by its own name.
-func TestCacheHoldsSuitesIndependently(t *testing.T) {
-	c := NewCache()
-	for _, n := range []string{legacyFIPSName, dynamicFIPSName} {
-		if _, err := c.Add(newSHA256, []byte(n), []byte(wolfGuardID)); err != nil {
-			t.Fatalf("Add(%q): %v", n, err)
-		}
-	}
-	if c.Len() != 2 {
-		t.Fatalf("cache holds %d suites, want 2", c.Len())
-	}
-
-	legacy, ok := c.Get([]byte(legacyFIPSName))
-	if !ok {
-		t.Fatal("legacy suite missing")
-	}
-	dynamic, ok := c.Get([]byte(dynamicFIPSName))
-	if !ok {
-		t.Fatal("dynamic suite missing")
-	}
-	if hex.EncodeToString(legacy.ChainKey) == hex.EncodeToString(dynamic.ChainKey) {
-		t.Error("two suites in one cache share a chaining key")
-	}
-}
-
-func TestCacheAddOverwrites(t *testing.T) {
-	c := NewCache()
-	if _, err := c.Add(newSHA256, []byte(legacyFIPSName), []byte(wolfGuardID)); err != nil {
-		t.Fatalf("Add: %v", err)
-	}
-	first, _ := c.Get([]byte(legacyFIPSName))
-
-	// Same name, different identifier, as a configuration reload would do.
-	if _, err := c.Add(newSHA256, []byte(legacyFIPSName), []byte(wireGuardID)); err != nil {
-		t.Fatalf("re-Add: %v", err)
-	}
-	second, _ := c.Get([]byte(legacyFIPSName))
-
-	if c.Len() != 1 {
-		t.Errorf("cache holds %d suites after overwrite, want 1", c.Len())
-	}
-	if hex.EncodeToString(first.Hash) == hex.EncodeToString(second.Hash) {
-		t.Error("re-Add with a different identifier did not replace the stored hash")
-	}
-}
-
-func TestCacheAddRejectsBadInput(t *testing.T) {
-	c := NewCache()
-	if _, err := c.Add(nil, []byte(legacyFIPSName), []byte(wolfGuardID)); !errors.Is(err, ErrNoHash) {
-		t.Errorf("Add error = %v, want %v", err, ErrNoHash)
-	}
-	if c.Len() != 0 {
-		t.Errorf("a failed Add stored %d suites, want 0", c.Len())
-	}
-}
-
-// TestCacheConcurrentReads exercises the lock. Run with -race for this to mean
-// anything; it is the handshake path's access pattern, many readers against a
-// cache built at startup.
-func TestCacheConcurrentReads(t *testing.T) {
-	c := NewCache()
-	if _, err := c.Add(newSHA256, []byte(legacyFIPSName), []byte(wolfGuardID)); err != nil {
-		t.Fatalf("Add: %v", err)
-	}
-
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 200; j++ {
-				if _, ok := c.Get([]byte(legacyFIPSName)); !ok {
-					t.Error("concurrent Get missed a present suite")
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 // failingHash is a hash.Hash whose primitive failed: Sum returns zeros and
