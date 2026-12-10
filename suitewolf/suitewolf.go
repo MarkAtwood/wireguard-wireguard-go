@@ -333,9 +333,7 @@ func (a *aesGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 		 * on the in-place path those bytes are in the caller's buffer. Clear
 		 * them rather than leave an unauthenticated partial plaintext where a
 		 * caller that ignored the error would read it. */
-		for i := range out {
-			out[i] = 0
-		}
+		wcadapt.Zero(out)
 		return nil, err
 	}
 	return head, nil
@@ -672,9 +670,7 @@ func (h *hmacHash) release() {
 	wolfSSL.Wc_HmacFree(ctx)
 	wolfSSL.Wc_HmacFreeAllocAligned(ctx)
 	// The key outlives the context otherwise, and it is the MAC's secret.
-	for i := range h.key {
-		h.key[i] = 0
-	}
+	wcadapt.Zero(h.key)
 	h.key = nil
 	h.err = ErrClosed
 }

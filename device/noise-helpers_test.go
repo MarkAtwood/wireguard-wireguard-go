@@ -21,11 +21,18 @@ import (
 type closeCounter struct {
 	hash.Hash
 	closes int
+	// shared counts into a total the caller owns, for the cases that build
+	// many of these and care how many were released rather than which. One
+	// double serves both; there used to be a second type for this alone.
+	shared *int
 	err    error
 }
 
 func (c *closeCounter) Close() error {
 	c.closes++
+	if c.shared != nil {
+		*c.shared++
+	}
 	return c.err
 }
 
@@ -85,7 +92,7 @@ func TestKDFClosesEveryContext(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &countingCloser{Hash: inner, closed: &closed}, nil
+		return &closeCounter{Hash: inner, shared: &closed}, nil
 	}
 
 	key := []byte("key material for the kdf helpers")
@@ -108,16 +115,6 @@ func TestKDFClosesEveryContext(t *testing.T) {
 	if closed != built {
 		t.Fatalf("built %d hmac contexts and closed %d; every one must be released", built, closed)
 	}
-}
-
-type countingCloser struct {
-	hash.Hash
-	closed *int
-}
-
-func (c *countingCloser) Close() error {
-	*c.closed++
-	return nil
 }
 
 // errBackendFailed stands in for a wolfCrypt return code.

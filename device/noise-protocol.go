@@ -10,14 +10,13 @@ import (
 	"crypto/cipher"
 	"errors"
 	"fmt"
-	"golang.zx2c4.com/wireguard/suite"
 	"hash"
 	"sync"
 	"time"
 
 	wolfSSL "github.com/wolfssl/go-wolfssl"
-
 	"golang.zx2c4.com/wireguard/initialstate"
+	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/tai64n"
 	"golang.zx2c4.com/wireguard/wire"
 )
@@ -64,12 +63,25 @@ const (
 )
 
 const (
-	MessageInitiationSize      = 246                                               // size of handshake initiation message
-	MessageResponseSize        = 157                                               // size of response message
+	/* FrozenInitiationSize and FrozenResponseSize are the DEPLOYED suite's
+	 * message lengths, not the protocol's.
+	 *
+	 * Upstream calls these FrozenInitiationSize and FrozenResponseSize and
+	 * gates the receive path on them directly. In this fork every length is
+	 * per-suite and those gates are acceptsInitiationSize and
+	 * acceptsResponseSize, so keeping upstream's names for values true of
+	 * exactly one of three accepted suites is a rebase trap: a rebase that
+	 * reinstated upstream's "len(packet) != FrozenInitiationSize" would
+	 * compile against them and silently gate on one suite. Renamed so that
+	 * fails to compile instead.
+	 *
+	 * They are not dead. They anchor the frozen deployed layout, which
+	 * gengolden checks its reflective encoder against. */
+	FrozenInitiationSize       = 246
+	FrozenResponseSize         = 157
 	MessageTransportHeaderSize = 16                                                // size of data preceding content in transport message
 	MessageTransportSize       = MessageTransportHeaderSize + MinTransportOverhead // size of empty transport
 	MessageKeepaliveSize       = MessageTransportSize                              // size of keepalive
-	MessageHandshakeSize       = MessageInitiationSize                             // size of largest handshake related message
 )
 
 /* The transport phase takes its cipher from the session's suite, so the tag
@@ -418,6 +430,15 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 // pinned to for initiating. A peer part-way through a migration may still
 // initiate with the old suite, and the response has to answer in the suite the
 // initiation was sent in.
+// errRejected marks a refusal the PACKET caused: a field of the wrong length,
+// an AEAD that does not authenticate, an unknown peer, a replay, a flood.
+//
+// It separates "this datagram is not for us, or is forged" from "this build or
+// configuration is broken". The first is reachable by anyone who can send a
+// packet and so must not reach a log level that is on by default; the second
+// is ours and must.
+var errRejected = errors.New("initiation rejected")
+
 // ConsumeMessageInitiation validates an inbound initiation and, if it
 // authenticates, returns the peer it came from.
 //
@@ -435,16 +456,6 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 //     are Errorf, because previously a device whose newly registered suite was
 //     misconfigured dropped every initiation from every peer with no log
 //     output at all, and an operator had nothing to grep for.
-//
-// errRejected marks a refusal the PACKET caused: a field of the wrong length,
-// an AEAD that does not authenticate, an unknown peer, a replay, a flood.
-//
-// It separates "this datagram is not for us, or is forged" from "this build or
-// configuration is broken". The first is reachable by anyone who can send a
-// packet and so must not reach a log level that is on by default; the second
-// is ours and must.
-var errRejected = errors.New("initiation rejected")
-
 func (device *Device) ConsumeMessageInitiation(s *suite.Suite, msg *MessageInitiation) *Peer {
 	peer, err := device.consumeMessageInitiation(s, msg)
 	switch {

@@ -93,11 +93,11 @@ func TestLegacyLayoutMatchesThePackageConstants(t *testing.T) {
 	}
 
 	_, layout := device.localSuite()
-	if got := layout.InitiationSize(); got != MessageInitiationSize {
-		t.Errorf("layout initiation size = %d, MessageInitiationSize = %d", got, MessageInitiationSize)
+	if got := layout.InitiationSize(); got != FrozenInitiationSize {
+		t.Errorf("layout initiation size = %d, FrozenInitiationSize = %d", got, FrozenInitiationSize)
 	}
-	if got := layout.ResponseSize(); got != MessageResponseSize {
-		t.Errorf("layout response size = %d, MessageResponseSize = %d", got, MessageResponseSize)
+	if got := layout.ResponseSize(); got != FrozenResponseSize {
+		t.Errorf("layout response size = %d, FrozenResponseSize = %d", got, FrozenResponseSize)
 	}
 	if got := layout.PublicKeySize; got != NoisePublicKeySize {
 		t.Errorf("layout public key size = %d, NoisePublicKeySize = %d", got, NoisePublicKeySize)
@@ -113,18 +113,18 @@ func TestAcceptedSizesGateOnLength(t *testing.T) {
 		t.Fatalf("initSuites: %v", err)
 	}
 
-	if !device.acceptsInitiationSize(MessageInitiationSize) {
-		t.Errorf("device rejects its own initiation size %d", MessageInitiationSize)
+	if !device.acceptsInitiationSize(FrozenInitiationSize) {
+		t.Errorf("device rejects its own initiation size %d", FrozenInitiationSize)
 	}
-	if !device.acceptsResponseSize(MessageResponseSize) {
-		t.Errorf("device rejects its own response size %d", MessageResponseSize)
+	if !device.acceptsResponseSize(FrozenResponseSize) {
+		t.Errorf("device rejects its own response size %d", FrozenResponseSize)
 	}
-	for _, n := range []int{0, 1, MessageInitiationSize - 1, MessageInitiationSize + 1} {
+	for _, n := range []int{0, 1, FrozenInitiationSize - 1, FrozenInitiationSize + 1} {
 		if device.acceptsInitiationSize(n) {
 			t.Errorf("device accepts an initiation of %d bytes", n)
 		}
 	}
-	if got, want := device.maxHandshakeSize(), MessageInitiationSize; got != want {
+	if got, want := device.maxHandshakeSize(), FrozenInitiationSize; got != want {
 		t.Errorf("maxHandshakeSize = %d, want %d", got, want)
 	}
 }
@@ -407,9 +407,9 @@ func TestAcceptSuiteAdmitsSamePrimitivesUnderADynamicName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LayoutFor: %v", err)
 	}
-	if dynamicLayout.InitiationSize() != MessageInitiationSize {
+	if dynamicLayout.InitiationSize() != FrozenInitiationSize {
 		t.Fatalf("the dynamic suite frames %d bytes, not the legacy %d, so this test is not about a collision",
-			dynamicLayout.InitiationSize(), MessageInitiationSize)
+			dynamicLayout.InitiationSize(), FrozenInitiationSize)
 	}
 
 	legacySuite := device.suites.local
@@ -422,7 +422,7 @@ func TestAcceptSuiteAdmitsSamePrimitivesUnderADynamicName(t *testing.T) {
 
 	// Identical lengths, and each still resolves to itself: the legacy suite
 	// because it arrives nameless, the dynamic one because it says who it is.
-	nameless := make([]byte, MessageInitiationSize)
+	nameless := make([]byte, FrozenInitiationSize)
 	got, _, _, ok := device.suiteForInitiation(nameless)
 	if !ok {
 		t.Fatal("a nameless legacy-sized initiation resolved to nothing")
@@ -439,8 +439,8 @@ func TestAcceptSuiteAdmitsSamePrimitivesUnderADynamicName(t *testing.T) {
 	if name := string(got.Name()); name != same {
 		t.Errorf("a named initiation resolved to %q, want %q", name, same)
 	}
-	if len(body) != MessageInitiationSize {
-		t.Errorf("the body handed on is %d bytes, want %d", len(body), MessageInitiationSize)
+	if len(body) != FrozenInitiationSize {
+		t.Errorf("the body handed on is %d bytes, want %d", len(body), FrozenInitiationSize)
 	}
 }
 
@@ -463,7 +463,7 @@ func TestAcceptSuiteAllowsDifferentLengths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LayoutFor: %v", err)
 	}
-	if sha384Layout.InitiationSize() == MessageInitiationSize {
+	if sha384Layout.InitiationSize() == FrozenInitiationSize {
 		t.Fatal("the test's two suites do not differ in length, so it proves nothing")
 	}
 

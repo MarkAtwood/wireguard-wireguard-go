@@ -147,10 +147,10 @@ func TestEncodingMatchesTheRunningImplementation(t *testing.T) {
 
 func TestSizesMatchTheDeployedConstants(t *testing.T) {
 	if got := deployedLayout.InitiationSize(); got != 246 {
-		t.Errorf("InitiationSize = %d, MessageInitiationSize is 246", got)
+		t.Errorf("InitiationSize = %d, FrozenInitiationSize is 246", got)
 	}
 	if got := deployedLayout.ResponseSize(); got != 157 {
-		t.Errorf("ResponseSize = %d, MessageResponseSize is 157", got)
+		t.Errorf("ResponseSize = %d, FrozenResponseSize is 157", got)
 	}
 	/* 72 was MessageCookieReplySize, a constant every suite had to share until
 	 * the reply was framed from one. The deployed suite still has to produce

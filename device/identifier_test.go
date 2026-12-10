@@ -8,10 +8,11 @@ package device
 import (
 	"bytes"
 	"errors"
-	"golang.zx2c4.com/wireguard/initialstate"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.zx2c4.com/wireguard/initialstate"
 )
 
 // otherIdentifier is a second fleet's identifier. Nothing about its value

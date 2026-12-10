@@ -763,6 +763,8 @@ func (device *Device) acceptsCookieReplySize(n int) bool {
 	return false
 }
 
+/* ---------- per-peer suite and identifier ---------- */
+
 // suiteFor returns the suite a peer uses, and its layout.
 //
 // A peer without an explicitly configured suite uses the device's, which is how

@@ -35,15 +35,6 @@ func newBLAKE2s() hash.Hash {
 	return h
 }
 
-func mustDecode(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		t.Fatalf("decoding oracle value %q: %v", s, err)
-	}
-	return b
-}
-
 // TestDeriveMatchesExternalOracle is the compatibility proof. Every expected
 // value was computed outside Go, so this checks the derivation against the
 // protocol rather than against itself:

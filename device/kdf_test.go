@@ -10,9 +10,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	wolfSSL "github.com/wolfssl/go-wolfssl"
 	"strings"
 	"testing"
+
+	wolfSSL "github.com/wolfssl/go-wolfssl"
 )
 
 type KDFTest struct {

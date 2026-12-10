@@ -145,8 +145,8 @@ func capture() (golden, error) {
 		out  *message
 		want int
 	}{
-		{init, &g.Initiation, device.MessageInitiationSize},
-		{resp, &g.Response, device.MessageResponseSize},
+		{init, &g.Initiation, device.FrozenInitiationSize},
+		{resp, &g.Response, device.FrozenResponseSize},
 	} {
 		var buf bytes.Buffer
 		if err := binary.Write(&buf, binary.LittleEndian, m.v); err != nil {
