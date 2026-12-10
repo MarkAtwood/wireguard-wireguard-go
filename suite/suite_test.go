@@ -305,3 +305,64 @@ func TestAEADKeyLengthGuardAppliesToEveryBackend(t *testing.T) {
 		}
 	}
 }
+
+// erringStubHash is a stubHash whose primitive failed: Sum returns zeros and
+// the reason is available only from Err, which is how every fallible backend
+// in this tree behaves.
+//
+// The assertion below is declared against ErrHash itself rather than against a
+// local copy of its shape, and that is half of what TestInitialstateHonours-
+// ErrHash is for.
+type erringStubHash struct{ stubHash }
+
+func (erringStubHash) Err() error { return errStubPrimitiveFailed }
+
+var errStubPrimitiveFailed = errors.New("suite_test: the primitive is not compiled in")
+
+var (
+	_ hash.Hash = erringStubHash{}
+	_ ErrHash   = erringStubHash{}
+)
+
+// TestInitialstateHonoursErrHash pins the two copies of the fallible-hash
+// interface to each other.
+//
+// initialstate declares its own `errHash interface { Err() error }` and must:
+// suite imports initialstate, so suite.ErrHash cannot be referenced there, and
+// declaring the interface at the point of consumption is what Go wants anyway.
+// What was missing is anything checking that the two still agree. Rename or
+// re-sign ErrHash's method and every wolfCrypt hash stops satisfying
+// initialstate's copy, hashErr returns nil for all of them, and Derive builds
+// a State from an all-zero ChainKey and reports success -- the jd8h.2 class,
+// and precisely what the derivation's own comment says every check is there to
+// prevent. The compiler sees two unrelated interfaces and go vet sees nothing.
+//
+// initialstate's own TestDeriveRefusesAFailedHash cannot witness that drift,
+// because its failing hash is declared in that package's test file and so
+// satisfies the local interface by construction. This package is the one place
+// that imports both, which is why the contract test lives here.
+//
+// mxp3.15 pinned each backend to suite.ErrHash with a compile-time assertion.
+// This is the other half: suite.ErrHash to initialstate's consumption of it.
+func TestInitialstateHonoursErrHash(t *testing.T) {
+	newHash := func() hash.Hash { return erringStubHash{stubHash{n: 32}} }
+
+	st, err := initialstate.Derive(newHash, []byte(dynamicName), []byte(identifier))
+	if err == nil {
+		t.Fatalf("Derive accepted a hash that reports a failed primitive, "+
+			"returning ChainKey %x and Hash %x: initialstate no longer recognises suite.ErrHash",
+			st.ChainKey, st.Hash)
+	}
+	if !errors.Is(err, errStubPrimitiveFailed) {
+		t.Fatalf("error %v does not wrap the failure the hash reported through ErrHash", err)
+	}
+	if st.ChainKey != nil || st.Hash != nil {
+		t.Fatalf("Derive returned state alongside an error: %+v", st)
+	}
+
+	// The same value through this package's own accessor, so the two readings
+	// of one interface are asserted side by side.
+	if got := HashErr(newHash()); !errors.Is(got, errStubPrimitiveFailed) {
+		t.Fatalf("HashErr returned %v, want the reported failure", got)
+	}
+}
