@@ -372,7 +372,7 @@ func TestMAC1IsNoOracleForTheAcceptSet(t *testing.T) {
 	 * exists, derives its own initial state and frames its own messages, and
 	 * this device serves no handshake of its length. */
 	device.suites.Lock()
-	unserved, err := device.suites.registry.Accept([]byte(sha384SuiteName), []byte(LegacyIdentifier))
+	unserved, err := suite.Accept([]byte(sha384SuiteName), []byte(LegacyIdentifier))
 	device.suites.Unlock()
 	if err != nil {
 		t.Fatalf("resolving a suite without accepting it: %v", err)

@@ -554,9 +554,8 @@ func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
 	// framed initiation lands exactly on the nameless suite's length. The
 	// length is computed rather than hardcoded so this keeps testing the
 	// collision if any layout changes.
-	reg := suite.NewRegistry()
 	const placeholder = ":placeholder"
-	sized, err := reg.AcceptLegacy([]byte(placeholder), suitestd.NameX25519,
+	sized, err := suite.AcceptLegacy([]byte(placeholder), suitestd.NameX25519,
 		suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
 	if err != nil {
 		t.Fatalf("building a probe suite: %v", err)
@@ -580,8 +579,7 @@ func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
 
 	build := func(t *testing.T) (named, nameless *suite.Suite) {
 		t.Helper()
-		r := suite.NewRegistry()
-		named, err := r.AcceptLegacy([]byte(collidingName), suitestd.NameX25519,
+		named, err := suite.AcceptLegacy([]byte(collidingName), suitestd.NameX25519,
 			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
 		if err != nil {
 			t.Fatalf("building the named suite: %v", err)
@@ -635,8 +633,7 @@ func TestNamelessCollisionGuardIsSymmetric(t *testing.T) {
 	t.Run("a non-colliding pair is still accepted in both orders", func(t *testing.T) {
 		// The guard must refuse a collision, not every mixture of named and
 		// nameless suites.
-		r := suite.NewRegistry()
-		short, err := r.AcceptLegacy([]byte(":short"), suitestd.NameX25519,
+		short, err := suite.AcceptLegacy([]byte(":short"), suitestd.NameX25519,
 			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
 		if err != nil {
 			t.Fatalf("building a short-named suite: %v", err)
@@ -861,7 +858,7 @@ func TestSetSuiteRefusesAnUnacceptedSuite(t *testing.T) {
 
 	// Resolved but never accepted: usable by this identity, so it passes every
 	// other gate in SetSuite and only membership can refuse it.
-	unaccepted, err := device.suites.registry.Accept(
+	unaccepted, err := suite.Accept(
 		[]byte(sha384SuiteName), []byte(LegacyIdentifier))
 	if err != nil {
 		t.Fatalf("resolving a suite off the registry: %v", err)
@@ -1068,8 +1065,7 @@ func TestAcceptRefusesTheNamelessPairsBoundary(t *testing.T) {
 	}
 
 	t.Run("a nameless suite that is not one of the two frozen names", func(t *testing.T) {
-		reg := suite.NewRegistry()
-		rogue, err := reg.AcceptLegacy([]byte("NotAFrozenName"), suitewolf.NameP256,
+		rogue, err := suite.AcceptLegacy([]byte("NotAFrozenName"), suitewolf.NameP256,
 			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
 		if err != nil {
 			t.Fatalf("building a nameless suite with an unfrozen name: %v", err)
@@ -1091,8 +1087,7 @@ func TestAcceptRefusesTheNamelessPairsBoundary(t *testing.T) {
 		 * is nameless, like the deployed name, and frames the same length
 		 * because the primitives are the same -- so accepting both must be
 		 * refused however they are ordered. */
-		reg := suite.NewRegistry()
-		twin, err := reg.AcceptLegacy([]byte(StockHandshakeName), suitewolf.NameP256,
+		twin, err := suite.AcceptLegacy([]byte(StockHandshakeName), suitewolf.NameP256,
 			suitewolf.NameHKDFSHA256, suitewolf.NameAESGCM256, []byte(LegacyIdentifier))
 		if err != nil {
 			t.Fatalf("building the twin suite: %v", err)

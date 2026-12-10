@@ -139,9 +139,8 @@ func TestStockSuiteUsesStockIdentifier(t *testing.T) {
 	_, s, _ := stockDevice(t)
 
 	// The same primitives under this deployment's identifier, for comparison.
-	// Resolved through a fresh registry so it is a separate suite value.
-	r := suite.NewRegistry()
-	wolf, err := r.AcceptFrozenIdentifier([]byte(StockHandshakeName),
+	// Resolved separately, so it is a distinct suite value.
+	wolf, err := suite.AcceptFrozenIdentifier([]byte(StockHandshakeName),
 		stockSuitePrimitives.kex, stockSuitePrimitives.kdf, stockSuitePrimitives.aead,
 		[]byte(LegacyIdentifier))
 	if err != nil {

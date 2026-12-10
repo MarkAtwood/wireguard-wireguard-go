@@ -313,12 +313,11 @@ func TestLayoutsDifferBySuite(t *testing.T) {
 		id        = "WolfGuard v1 info@wolfssl.com"
 	)
 
-	r := suite.NewRegistry()
-	fips, err := r.Accept([]byte(fipsName), []byte(id))
+	fips, err := suite.Accept([]byte(fipsName), []byte(id))
 	if err != nil {
 		t.Fatalf("Accept fips: %v", err)
 	}
-	stock, err := r.Accept([]byte(stockName), []byte(id))
+	stock, err := suite.Accept([]byte(stockName), []byte(id))
 	if err != nil {
 		t.Fatalf("Accept stock: %v", err)
 	}
@@ -561,11 +560,10 @@ func (a sizedAEAD) NonceSize() int { return a.nonceSize }
 // carries instead.
 func TestCookieReplyFramingFollowsTheAEAD(t *testing.T) {
 	const id = "WolfGuard v1 info@wolfssl.com"
-	r := suite.NewRegistry()
 
 	layoutOf := func(name string) Layout {
 		t.Helper()
-		s, err := r.Accept([]byte(name), []byte(id))
+		s, err := suite.Accept([]byte(name), []byte(id))
 		if err != nil {
 			t.Fatalf("Accept %q: %v", name, err)
 		}

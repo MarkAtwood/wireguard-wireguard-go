@@ -23,7 +23,7 @@ import (
 // deployment: a peer in the field computes its keys from exactly these bytes,
 // so changing either one makes this device unable to talk to any of them.
 //
-// They are not parsed. The legacy vocabulary is not the registry vocabulary,
+// They are not parsed. The legacy vocabulary is not the suite vocabulary,
 // SECP256R1 against P-256 and AesGcm against AEAD_AES_256_GCM, so the suite's
 // primitives are stated in legacySuitePrimitives rather than read out of the
 // name.
@@ -50,8 +50,8 @@ var legacySuitePrimitives = struct{ kex, kdf, aead string }{
 // terminator, which is what strlen semantics here reproduce.
 const StockIdentifier = "WireGuard v1 zx2c4 Jason@zx2c4.com"
 
-// stockSuitePrimitives names, in registry terms, what the stock handshake name
-// means. Its vocabulary is no more the registry's than the legacy name's is:
+// stockSuitePrimitives names, in suite terms, what the stock handshake name
+// means. Its vocabulary is no more the suite package's than the legacy name's:
 // "25519" against X25519, "ChaChaPoly" against AEAD_CHACHA20_POLY1305 and
 // "BLAKE2s" against HKDF-BLAKE2S-256.
 var stockSuitePrimitives = struct{ kex, kdf, aead string }{
@@ -82,8 +82,6 @@ var stockSuitePrimitives = struct{ kex, kdf, aead string }{
 type deviceSuites struct {
 	sync.RWMutex
 
-	// registry holds every suite this device will accept.
-	registry *suite.Registry
 	// local is the suite used when initiating, and the default for a peer.
 	local *suite.Suite
 	// localLayout is local's message layout, cached so the send path does not
@@ -376,26 +374,26 @@ func (device *Device) AcceptSuite(name []byte) (*suite.Suite, error) {
 // Must be called with device.suites held for writing.
 func (device *Device) resolveSuite(name, identifier []byte) (*suite.Suite, error) {
 	if string(name) == LegacyHandshakeName {
-		return device.suites.registry.AcceptLegacy(name,
+		return suite.AcceptLegacy(name,
 			legacySuitePrimitives.kex,
 			legacySuitePrimitives.kdf,
 			legacySuitePrimitives.aead,
 			identifier)
 	}
 	// The stock name is the other construction string whose vocabulary is not
-	// the registry's, so it takes the same route. It differs from legacy in
+	// the suite package's, so it takes the same route. It differs from legacy in
 	// one way that matters: the identifier handed in is ignored, because
 	// stock's is part of its construction rather than a deployment choice.
 	// AcceptFrozenIdentifier records that, so a later SetIdentifier does not
 	// re-derive this suite's opening state out from under it.
 	if string(name) == StockHandshakeName {
-		return device.suites.registry.AcceptFrozenIdentifier(name,
+		return suite.AcceptFrozenIdentifier(name,
 			stockSuitePrimitives.kex,
 			stockSuitePrimitives.kdf,
 			stockSuitePrimitives.aead,
 			[]byte(StockIdentifier))
 	}
-	return device.suites.registry.Accept(name, identifier)
+	return suite.Accept(name, identifier)
 }
 
 // UnacceptSuite removes a suite from the set this device accepts.
@@ -410,10 +408,11 @@ func (device *Device) resolveSuite(name, identifier []byte) (*suite.Suite, error
 // back, since responses are routed by length out of the accept set, so every
 // handshake would fail with nothing in the configuration to say why.
 //
-// The suite stays resolvable in the registry, which is a factory here rather
-// than the accept set: nothing in this package looks a suite up by name through
-// it, and leaving the entry makes accepting the suite again a re-derivation
-// rather than a re-resolution.
+// The suite stays RESOLVABLE, since resolution is a pure function of the name
+// and the identifier, but nothing retains it. There used to be a registry
+// holding a second copy of the accept set that this function did not prune,
+// which made it a growing superset that diverged the first time a suite was
+// retired; it had no reader and is gone (WOLFGUARD-AGILITY-ru33.2).
 func (device *Device) UnacceptSuite(name string) error {
 	/* The identity lock for WRITING, outermost, and it is what makes the
 	 * pinned-peer refusal below mean anything.
@@ -584,8 +583,8 @@ func (device *Device) suiteConfig() (accepted []string, local string) {
 
 // acceptedSuite returns an accepted suite by handshake name.
 //
-// Pinning a peer goes through this rather than through the registry, so a peer
-// can only be moved onto a suite the device also accepts.
+// Pinning a peer goes through this rather than resolving the name afresh, so a
+// peer can only be moved onto a suite the device also accepts.
 func (device *Device) acceptedSuite(name string) (*suite.Suite, bool) {
 	device.suites.RLock()
 	defer device.suites.RUnlock()
@@ -722,7 +721,6 @@ func (device *Device) initSuites() error {
 	device.suites.Lock()
 	defer device.suites.Unlock()
 
-	device.suites.registry = suite.NewRegistry()
 	device.suites.accepted = make(map[string]suiteEntry)
 	device.suites.initiationSizes = make(map[int]int)
 	device.suites.responseSizes = make(map[int]int)

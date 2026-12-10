@@ -276,8 +276,7 @@ func TestAcceptResolvesDynamicName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := suite.NewRegistry()
-			s, err := r.Accept([]byte(tt.hsName), []byte(wolfGuardID))
+			s, err := suite.Accept([]byte(tt.hsName), []byte(wolfGuardID))
 			if err != nil {
 				t.Fatalf("Accept(%q): %v", tt.hsName, err)
 			}
@@ -305,8 +304,7 @@ func TestAcceptResolvesDynamicName(t *testing.T) {
 // key and hash that deployed wolfGuard peers compute today. Both expected
 // values were computed with coreutils, not by this code.
 func TestAcceptLegacyReproducesDeployedState(t *testing.T) {
-	r := suite.NewRegistry()
-	s, err := r.AcceptLegacy([]byte(legacyFIPSName), "P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM", []byte(wolfGuardID))
+	s, err := suite.AcceptLegacy([]byte(legacyFIPSName), "P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM", []byte(wolfGuardID))
 	if err != nil {
 		t.Fatalf("AcceptLegacy: %v", err)
 	}
@@ -323,26 +321,24 @@ func TestAcceptLegacyReproducesDeployedState(t *testing.T) {
 	}
 }
 
-// TestRegistryHoldsTwoLiveSuites is the migration case: both suites accepted at
-// once, each found by its own name, with distinct initial state.
-func TestRegistryHoldsTwoLiveSuites(t *testing.T) {
-	r := suite.NewRegistry()
-	for _, n := range []string{fipsName, stockName} {
-		if _, err := r.Accept([]byte(n), []byte(wolfGuardID)); err != nil {
-			t.Fatalf("Accept(%q): %v", n, err)
-		}
+// TestTwoLiveSuitesHaveDistinctState is the migration case: both suites
+// resolve at once, each under its own name, with distinct initial state.
+//
+// It used to go through a Registry and assert Len() and Lookup(). That
+// registry was a second copy of the accept set with no reader, never pruned by
+// UnacceptSuite (WOLFGUARD-AGILITY-ru33.2); what matters here was always that
+// the two names derive different state, which is checked directly.
+func TestTwoLiveSuitesHaveDistinctState(t *testing.T) {
+	a, err := suite.Accept([]byte(fipsName), []byte(wolfGuardID))
+	if err != nil {
+		t.Fatalf("Accept(%q): %v", fipsName, err)
 	}
-	if r.Len() != 2 {
-		t.Fatalf("registry holds %d suites, want 2", r.Len())
+	b, err := suite.Accept([]byte(stockName), []byte(wolfGuardID))
+	if err != nil {
+		t.Fatalf("Accept(%q): %v", stockName, err)
 	}
-
-	a, ok := r.Lookup([]byte(fipsName))
-	if !ok {
-		t.Fatal("fips suite missing")
-	}
-	b, ok := r.Lookup([]byte(stockName))
-	if !ok {
-		t.Fatal("stock suite missing")
+	if string(a.Name()) != fipsName || string(b.Name()) != stockName {
+		t.Fatalf("names are %q and %q, want %q and %q", a.Name(), b.Name(), fipsName, stockName)
 	}
 	if bytes.Equal(a.State.ChainKey, b.State.ChainKey) {
 		t.Error("two live suites share a chaining key")
@@ -351,24 +347,24 @@ func TestRegistryHoldsTwoLiveSuites(t *testing.T) {
 		t.Error("expected the two suites to differ in public key size, which is what forces runtime sizing")
 	}
 
-	if _, ok := r.Lookup([]byte(":P-384:HKDF-SHA-384:AEAD_AES_256_GCM")); ok {
-		t.Error("Lookup reported a hit for a suite never accepted")
-	}
+	/* The third assertion is deliberately gone rather than replaced. It was
+	 * Lookup reporting a miss for ":P-384:HKDF-SHA-384:AEAD_AES_256_GCM",
+	 * which is a statement about the deleted map and not about this package:
+	 * suitestd registers P-384, so that name resolves perfectly well here.
+	 * Whether a device SERVES a suite is the accept set's business and is
+	 * tested in device/ (WOLFGUARD-AGILITY-ru33.2). */
 }
 
 // TestAcceptRejectsEmptyIdentifier covers the derivation failing after the name
 // resolves. The identifier is configuration, so an empty one is a local wiring
 // mistake and must not produce a half-registered suite.
 func TestAcceptRejectsEmptyIdentifier(t *testing.T) {
-	r := suite.NewRegistry()
-	if _, err := r.Accept([]byte(fipsName), nil); !errors.Is(err, initialstate.ErrEmptyIdentifier) {
+	s, err := suite.Accept([]byte(fipsName), nil)
+	if !errors.Is(err, initialstate.ErrEmptyIdentifier) {
 		t.Errorf("Accept with no identifier error = %v, want %v", err, initialstate.ErrEmptyIdentifier)
 	}
-	if r.Len() != 0 {
-		t.Errorf("failed Accept stored %d suites, want 0", r.Len())
-	}
-	if _, ok := r.Lookup([]byte(fipsName)); ok {
-		t.Error("a failed Accept left the suite findable")
+	if s != nil {
+		t.Error("a failed Accept returned a suite")
 	}
 }
 
@@ -482,24 +478,22 @@ func TestRegisterHashAndAEADSubstituteBackends(t *testing.T) {
 }
 
 func TestAcceptLegacyRejectsUnknownPrimitive(t *testing.T) {
-	r := suite.NewRegistry()
 	// The legacy vocabulary is exactly what must not be passed through here.
-	_, err := r.AcceptLegacy([]byte(legacyFIPSName), "SECP256R1", "SHA256", "AesGcm", []byte(wolfGuardID))
+	s, err := suite.AcceptLegacy([]byte(legacyFIPSName), "SECP256R1", "SHA256", "AesGcm", []byte(wolfGuardID))
 	if !errors.Is(err, suite.ErrUnknownKEX) {
 		t.Errorf("AcceptLegacy error = %v, want %v", err, suite.ErrUnknownKEX)
 	}
-	if r.Len() != 0 {
-		t.Errorf("failed AcceptLegacy stored %d suites, want 0", r.Len())
+	if s != nil {
+		t.Error("a failed AcceptLegacy returned a suite")
 	}
 }
 
 func TestAcceptRejectsUnimplementedPrimitive(t *testing.T) {
-	r := suite.NewRegistry()
-	_, err := r.Accept([]byte(":X25519+ML-KEM-768:HKDF-SHA-256:AEAD_AES_256_GCM"), []byte(wolfGuardID))
+	s, err := suite.Accept([]byte(":X25519+ML-KEM-768:HKDF-SHA-256:AEAD_AES_256_GCM"), []byte(wolfGuardID))
 	if !errors.Is(err, suite.ErrUnknownKEX) {
 		t.Errorf("Accept of an unimplemented hybrid error = %v, want %v", err, suite.ErrUnknownKEX)
 	}
-	if r.Len() != 0 {
-		t.Errorf("failed Accept stored %d suites, want 0", r.Len())
+	if s != nil {
+		t.Error("a failed Accept returned a suite")
 	}
 }

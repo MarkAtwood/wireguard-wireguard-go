@@ -115,17 +115,20 @@ func TestNoBackendResolvesNothing(t *testing.T) {
 		}
 	}
 
-	r := NewRegistry()
 	for _, n := range []string{
 		":X25519:HKDF-BLAKE2S-256:AEAD_CHACHA20_POLY1305",
 		":P-256:HKDF-SHA-256:AEAD_AES_256_GCM",
 	} {
-		if _, err := r.Accept([]byte(n), []byte(identifier)); err == nil {
+		s, err := Accept([]byte(n), []byte(identifier))
+		if err == nil {
 			t.Errorf("Accept(%q) succeeded with no backend registered", n)
 		}
-	}
-	if r.Len() != 0 {
-		t.Errorf("registry holds %d suites with no backend registered", r.Len())
+		/* And handed back nothing. This used to assert Registry.Len() == 0;
+		 * with the registry gone, what a failed Accept must not do is return
+		 * a half-built suite (WOLFGUARD-AGILITY-ru33.2). */
+		if s != nil {
+			t.Errorf("Accept(%q) failed but returned a suite", n)
+		}
 	}
 }
 
@@ -191,27 +194,36 @@ func TestResolveRejectsUnknownPrimitives(t *testing.T) {
 
 func TestAcceptRejectsMalformedName(t *testing.T) {
 	registerStubs(t)
-	r := NewRegistry()
 
-	if _, err := r.Accept([]byte(legacyName), []byte(identifier)); !errors.Is(err, handshakename.ErrNoLead) {
-		t.Errorf("Accept of a legacy name error = %v, want %v", err, handshakename.ErrNoLead)
-	}
-	if _, err := r.Accept([]byte(":P-256:HKDF-SHA-256"), []byte(identifier)); !errors.Is(err, handshakename.ErrFieldCount) {
-		t.Errorf("Accept of a two-field name error = %v, want %v", err, handshakename.ErrFieldCount)
-	}
-	if r.Len() != 0 {
-		t.Errorf("failed Accepts stored %d suites, want 0", r.Len())
+	for _, c := range []struct {
+		name string
+		want error
+	}{
+		{legacyName, handshakename.ErrNoLead},
+		{":P-256:HKDF-SHA-256", handshakename.ErrFieldCount},
+	} {
+		s, err := Accept([]byte(c.name), []byte(identifier))
+		if !errors.Is(err, c.want) {
+			t.Errorf("Accept(%q) error = %v, want %v", c.name, err, c.want)
+		}
+		if s != nil {
+			t.Errorf("Accept(%q) failed but returned a suite", c.name)
+		}
 	}
 }
 
-// TestAcceptAndLookup covers the registry mechanism: a dynamic name resolves,
-// is found by name, carries its initial state, and a name never accepted is
-// absent.
-func TestAcceptAndLookup(t *testing.T) {
+// TestAcceptDerivesTheSuite covers what Accept produces: a dynamic name
+// resolves to the named primitives and carries the opening state that name and
+// identifier derive.
+//
+// It used to also check Registry.Lookup, which no longer exists: the registry
+// was a second copy of the accept set with no reader, never pruned by
+// UnacceptSuite, behind a doc comment claiming a miss meant the device did not
+// accept the suite (WOLFGUARD-AGILITY-ru33.2).
+func TestAcceptDerivesTheSuite(t *testing.T) {
 	registerStubs(t)
-	r := NewRegistry()
 
-	s, err := r.Accept([]byte(dynamicName), []byte(identifier))
+	s, err := Accept([]byte(dynamicName), []byte(identifier))
 	if err != nil {
 		t.Fatalf("Accept: %v", err)
 	}
@@ -225,23 +237,25 @@ func TestAcceptAndLookup(t *testing.T) {
 		t.Errorf("ChainKey is %d bytes, want the stub hash's 32", len(s.State.ChainKey))
 	}
 
-	found, ok := r.Lookup([]byte(dynamicName))
-	if !ok || found != s {
-		t.Error("Lookup did not return the accepted suite")
+	/* Two Accepts of the same name are independent values, not one shared
+	 * entry. That is what replaced the registry: resolution is a pure
+	 * function of the name and the identifier, so there is nothing to keep. */
+	again, err := Accept([]byte(dynamicName), []byte(identifier))
+	if err != nil {
+		t.Fatalf("Accept again: %v", err)
 	}
-	if _, ok := r.Lookup([]byte(":P-384:HKDF-SHA-256:AEAD_AES_256_GCM")); ok {
-		t.Error("Lookup reported a hit for a suite never accepted")
+	if again == s {
+		t.Error("two Accepts returned the same pointer, so something is still being retained")
 	}
-	if r.Len() != 1 {
-		t.Errorf("registry holds %d suites, want 1", r.Len())
+	if !bytes.Equal(again.State.ChainKey, s.State.ChainKey) || !bytes.Equal(again.State.Hash, s.State.Hash) {
+		t.Error("two Accepts of the same name derived different opening states")
 	}
 }
 
 func TestAcceptLegacyStatesItsPrimitives(t *testing.T) {
 	registerStubs(t)
-	r := NewRegistry()
 
-	s, err := r.AcceptLegacy([]byte(legacyName), "P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM", []byte(identifier))
+	s, err := AcceptLegacy([]byte(legacyName), "P-256", "HKDF-SHA-256", "AEAD_AES_256_GCM", []byte(identifier))
 	if err != nil {
 		t.Fatalf("AcceptLegacy: %v", err)
 	}
@@ -251,23 +265,20 @@ func TestAcceptLegacyStatesItsPrimitives(t *testing.T) {
 
 	// The legacy spellings must not resolve, which is why a legacy suite's
 	// primitives have to be stated rather than parsed out of its name.
-	if _, err := r.AcceptLegacy([]byte(legacyName), "SECP256R1", "SHA256", "AesGcm", []byte(identifier)); !errors.Is(err, ErrUnknownKEX) {
+	if _, err := AcceptLegacy([]byte(legacyName), "SECP256R1", "SHA256", "AesGcm", []byte(identifier)); !errors.Is(err, ErrUnknownKEX) {
 		t.Errorf("AcceptLegacy with legacy spellings error = %v, want %v", err, ErrUnknownKEX)
 	}
 }
 
 func TestAcceptRejectsEmptyIdentifier(t *testing.T) {
 	registerStubs(t)
-	r := NewRegistry()
 
-	if _, err := r.Accept([]byte(dynamicName), nil); !errors.Is(err, initialstate.ErrEmptyIdentifier) {
+	s, err := Accept([]byte(dynamicName), nil)
+	if !errors.Is(err, initialstate.ErrEmptyIdentifier) {
 		t.Errorf("Accept with no identifier error = %v, want %v", err, initialstate.ErrEmptyIdentifier)
 	}
-	if r.Len() != 0 {
-		t.Errorf("failed Accept stored %d suites, want 0", r.Len())
-	}
-	if _, ok := r.Lookup([]byte(dynamicName)); ok {
-		t.Error("a failed Accept left the suite findable")
+	if s != nil {
+		t.Error("a failed Accept returned a suite")
 	}
 }
 

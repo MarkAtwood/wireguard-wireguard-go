@@ -341,25 +341,38 @@ func Resolve(kex, kdf, aead string) (*Suite, error) {
 	}, nil
 }
 
-// Registry holds the suites a device accepts, keyed by handshake name.
-//
-// Safe for concurrent use. Use NewRegistry; a Registry carries a lock and must
-// be passed by pointer.
-type Registry struct {
-	mu     sync.RWMutex
-	byName map[string]*Suite
-}
+/* These three are constructors, not a store.
+ *
+ * There used to be a Registry holding a second copy of the accept set, keyed
+ * by handshake name, written by all three of them. Nothing read it: Lookup and
+ * Len had no non-test caller anywhere in the tree. A device routes inbound
+ * packets out of its own accepted map, which it must, because that also
+ * carries the wire.Layout the Registry did not hold.
+ *
+ * So it was a never-pruned second source of truth. UnacceptSuite and
+ * ReplaceSuites delete from the accept set and knew nothing of it, making it a
+ * monotonically growing superset keyed on operator-supplied UAPI names, which
+ * diverged permanently the first time a suite was retired. And Lookup's doc
+ * said "a miss means this device does not accept that suite" -- a hit did not
+ * mean accepted, since retired suites stayed, and a miss only meant
+ * never-resolved. A maintainer routing the accept-set check through it, which
+ * is exactly what it looked like the right way to do, would have served suites
+ * the operator had explicitly retired: the failure UnacceptSuite and
+ * ReplaceSuites exist to prevent.
+ *
+ * The comment that authorised keeping entries claimed it made re-accepting a
+ * re-derivation rather than a re-resolution. There was no such short circuit:
+ * every path re-ran Parse, Resolve and the derivation, and overwrote the entry.
+ *
+ * This is the mirror of jd8h.11, which deleted initialstate.Cache as a
+ * duplicate OF the Registry. The storage that survived was the one with no
+ * reader (WOLFGUARD-AGILITY-ru33.2).
+ */
 
-// NewRegistry returns an empty Registry.
-func NewRegistry() *Registry {
-	return &Registry{byName: make(map[string]*Suite)}
-}
-
-// Accept resolves a dynamic handshake name, derives its initial state, and
-// stores the suite so Lookup can find it. It returns the stored suite.
+// Accept resolves a dynamic handshake name and derives its initial state.
 //
 // identifier is per-peer configuration distributed out of band, not wire data.
-func (r *Registry) Accept(name, identifier []byte) (*Suite, error) {
+func Accept(name, identifier []byte) (*Suite, error) {
 	parsed, err := handshakename.Parse(name)
 	if err != nil {
 		return nil, fmt.Errorf("accepting suite: %w", err)
@@ -369,33 +382,33 @@ func (r *Registry) Accept(name, identifier []byte) (*Suite, error) {
 	if err != nil {
 		return nil, fmt.Errorf("accepting %q: %w", name, err)
 	}
-	return r.store(s, parsed.Raw(), identifier)
+	return derive(s, parsed.Raw(), identifier)
 }
 
-// AcceptLegacy stores a suite whose handshake name is a compiled-in constant
+// AcceptLegacy resolves a suite whose handshake name is a compiled-in constant
 // rather than a dynamic name, so its primitives are stated rather than parsed.
 //
 // The name is used verbatim as the hash input, which is what keeps a legacy
 // peer's chaining key byte-identical to what it computes today.
-func (r *Registry) AcceptLegacy(name []byte, kex, kdf, aead string, identifier []byte) (*Suite, error) {
+func AcceptLegacy(name []byte, kex, kdf, aead string, identifier []byte) (*Suite, error) {
 	s, err := Resolve(kex, kdf, aead)
 	if err != nil {
 		return nil, fmt.Errorf("accepting legacy %q: %w", name, err)
 	}
 	owned := make([]byte, len(name))
 	copy(owned, name)
-	return r.store(s, owned, identifier)
+	return derive(s, owned, identifier)
 }
 
-// AcceptFrozenIdentifier stores a suite whose handshake name AND identifier are
-// both fixed by its construction.
+// AcceptFrozenIdentifier resolves a suite whose handshake name AND identifier
+// are both fixed by its construction.
 //
 // Separate from AcceptLegacy because of what it refuses to do later rather than
-// what it does now: the stored suite is marked so that a device changing its
-// own identifier does not re-derive this one's opening state. Stock WireGuard
-// is the only such suite, and its identifier is as much a part of the protocol
-// as its handshake name.
-func (r *Registry) AcceptFrozenIdentifier(name []byte, kex, kdf, aead string, identifier []byte) (*Suite, error) {
+// what it does now: the suite is marked so that a device changing its own
+// identifier does not re-derive this one's opening state. Stock WireGuard is
+// the only such suite, and its identifier is as much a part of the protocol as
+// its handshake name.
+func AcceptFrozenIdentifier(name []byte, kex, kdf, aead string, identifier []byte) (*Suite, error) {
 	if len(identifier) == 0 {
 		return nil, fmt.Errorf("accepting %q: a frozen identifier cannot be empty", name)
 	}
@@ -406,40 +419,19 @@ func (r *Registry) AcceptFrozenIdentifier(name []byte, kex, kdf, aead string, id
 	s.frozenIdentifier = true
 	owned := make([]byte, len(name))
 	copy(owned, name)
-	return r.store(s, owned, identifier)
+	return derive(s, owned, identifier)
 }
 
-func (r *Registry) store(s *Suite, name, identifier []byte) (*Suite, error) {
+// derive attaches a suite's handshake name and the opening state that name and
+// identifier produce. It is the one step all three constructors share.
+func derive(s *Suite, name, identifier []byte) (*Suite, error) {
 	st, err := initialstate.Derive(s.NewHash, name, identifier)
 	if err != nil {
 		return nil, fmt.Errorf("deriving initial state for %q: %w", name, err)
 	}
 	s.State = st
 	s.name = name
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.byName[string(name)] = s
 	return s, nil
-}
-
-// Lookup returns the accepted suite for a handshake name.
-//
-// A miss means this device does not accept that suite. That is an ordinary
-// outcome on an unauthenticated path, since a peer may name anything, so it is
-// reported as absence rather than as an error.
-func (r *Registry) Lookup(name []byte) (*Suite, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	s, ok := r.byName[string(name)]
-	return s, ok
-}
-
-// Len is how many suites the Registry accepts.
-func (r *Registry) Len() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.byName)
 }
 
 // ErrHash is implemented by a hash.Hash whose primitive can fail.

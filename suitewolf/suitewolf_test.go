@@ -437,8 +437,7 @@ func TestBothBackendsDeriveTheSameState(t *testing.T) {
 	derive := func(t *testing.T, register func()) *suite.Suite {
 		t.Helper()
 		register()
-		r := suite.NewRegistry()
-		s, err := r.AcceptLegacy([]byte(legacyName), NameP256, NameHKDFSHA256, NameAESGCM256, []byte(identifier))
+		s, err := suite.AcceptLegacy([]byte(legacyName), NameP256, NameHKDFSHA256, NameAESGCM256, []byte(identifier))
 		if err != nil {
 			t.Fatalf("AcceptLegacy: %v", err)
 		}

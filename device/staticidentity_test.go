@@ -73,7 +73,7 @@ func TestSuiteWithAnotherKeyExchangeIsRefused(t *testing.T) {
 			// And so is pinning a peer to it. The suite is resolved directly,
 			// bypassing AcceptSuite, so this tests SetSuite's own gate rather
 			// than relying on the suite being unavailable.
-			s, err := device.suites.registry.Accept([]byte(c.suite), []byte(LegacyIdentifier))
+			s, err := suite.Accept([]byte(c.suite), []byte(LegacyIdentifier))
 			if err != nil {
 				t.Fatalf("resolving %q: %v", c.suite, err)
 			}
