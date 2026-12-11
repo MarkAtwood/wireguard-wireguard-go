@@ -290,10 +290,12 @@ type Handshake struct {
 	chainKey                  []byte            // chain key, the suite's hash length
 	presharedKey              NoisePresharedKey // psk
 	localEphemeral            NoisePrivateKey   // ephemeral secret key
+	localEphemeralKEM         []byte            // hybrid: ML-KEM decapsulation key, kept by the initiator from its initiation until it consumes the response; nil for a pure-DH suite
+	remoteEphemeralKEM        []byte            // hybrid: ML-KEM encapsulation key the responder received, kept until it builds the response; nil for a pure-DH suite
 	localIndex                uint32            // used to clear hash-table
 	remoteIndex               uint32            // index for sending
 	remoteStatic              NoisePublicKey    // long term key
-	remoteEphemeral           NoisePublicKey    // ephemeral public key
+	remoteEphemeral           NoisePublicKey    // ephemeral public key (the classical point only, for a hybrid suite)
 	precomputedStaticStatic   []byte            // precomputed shared secret
 	suite                     *suite.Suite      // the suite this handshake runs under
 	layout                    wire.Layout       // suite's message layout, cached with it
@@ -342,6 +344,12 @@ func mixHash(newHash func() hash.Hash, dst, h, data []byte) error {
 func (h *Handshake) Clear() {
 	h.localEphemeral.clear()
 	h.remoteEphemeral.clear()
+	// The decapsulation key is secret ephemeral key material, so it is wiped,
+	// not just dropped. The encapsulation key is public, but there is no reason
+	// to keep it either.
+	setZero(h.localEphemeralKEM)
+	h.localEphemeralKEM = nil
+	h.remoteEphemeralKEM = nil
 	setZero(h.chainKey)
 	setZero(h.hash)
 	h.localIndex = 0
@@ -400,6 +408,35 @@ func init() {
 // and a 16 byte tag -- would encode without error and go out MACed under one
 // suite's cookie key with the other's transcript, which cannot authenticate
 // (WOLFGUARD-AGILITY-ru33.25).
+// classicalPoint returns the classical Diffie-Hellman point at the front of a
+// wire ephemeral field. For a hybrid suite the field is the point followed by
+// the KEM half (an encapsulation key or a ciphertext); the point is what the
+// P-256 operations and SetBytes need. For a pure-DH suite the whole field is
+// the point. The field's total length was already fixed by the codec, so this
+// only has to find the boundary, but it checks anyway: a handshake worker must
+// never slice out of range on attacker-framed bytes.
+func classicalPoint(s *suite.Suite, field []byte) (point, kem []byte, err error) {
+	n := s.KEX.PublicKeySize()
+	if len(field) < n {
+		return nil, nil, fmt.Errorf("ephemeral field is %d bytes, need at least %d for the point: %w",
+			len(field), n, errRejected)
+	}
+	return field[:n], field[n:], nil
+}
+
+// joinEphemeral builds a wire ephemeral field from a classical point and an
+// optional KEM half. With no KEM half it returns the point unchanged, so a
+// pure-DH suite frames exactly what it did before.
+func joinEphemeral(point, kem []byte) []byte {
+	if len(kem) == 0 {
+		return bytes.Clone(point)
+	}
+	field := make([]byte, 0, len(point)+len(kem))
+	field = append(field, point...)
+	field = append(field, kem...)
+	return field
+}
+
 func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *suite.Suite, wire.Layout, error) {
 	device.staticIdentity.RLock()
 	defer device.staticIdentity.RUnlock()
@@ -432,12 +469,27 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *
 		return nil, nil, wire.Layout{}, err
 	}
 
+	// Hybrid suite: generate the ML-KEM ephemeral too. Its encapsulation key
+	// rides in the ephemeral field after the classical point; its
+	// decapsulation key is kept to open the responder's ciphertext when the
+	// response arrives. A pure-DH suite has no Ephemeral KEM and this is
+	// skipped, framing exactly the classical point.
+	var kemEncapKey []byte
+	if peerSuite.Ephemeral != nil {
+		dk, ek, kerr := peerSuite.Ephemeral.GenerateKey()
+		if kerr != nil {
+			return nil, nil, wire.Layout{}, fmt.Errorf("generating the hybrid kem key: %w", kerr)
+		}
+		handshake.localEphemeralKEM = dk
+		kemEncapKey = ek
+	}
+
 	if err := handshake.mixHash(handshake.remoteStatic.Bytes()); err != nil {
 		return nil, nil, wire.Layout{}, err
 	}
 	msg := MessageInitiation{
 		Type:      MessageInitiationType,
-		Ephemeral: bytes.Clone(ephemeral.Bytes()),
+		Ephemeral: joinEphemeral(ephemeral.Bytes(), kemEncapKey),
 		MAC1:      make([]byte, layout.MACSize),
 		MAC2:      make([]byte, layout.MACSize),
 	}
@@ -630,8 +682,16 @@ func (device *Device) consumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 
 	// decrypt static key
 	var peerPK NoisePublicKey
+	// The classical point is the front of the ephemeral field; a hybrid suite
+	// carries the sender's KEM encapsulation key after it, which the response
+	// will encapsulate to. The whole field was already mixed into the
+	// transcript above; only the point is a Diffie-Hellman public key.
+	ephPoint, ephKEM, err := classicalPoint(s, msg.Ephemeral)
+	if err != nil {
+		return nil, err
+	}
 	var msgEphemeralKey NoisePublicKey
-	if err := msgEphemeralKey.SetBytes(msg.Ephemeral); err != nil {
+	if err := msgEphemeralKey.SetBytes(ephPoint); err != nil {
 		/* Straight off the wire, so a refusal here is ordinary garbage. */
 		return nil, fmt.Errorf("the sender's ephemeral is unusable: %w: %w", err, errRejected)
 	}
@@ -753,9 +813,12 @@ func (device *Device) consumeMessageInitiation(s *suite.Suite, msg *MessageIniti
 	handshake.hash = bytes.Clone(hash)
 	handshake.chainKey = bytes.Clone(chainKey)
 	handshake.remoteIndex = msg.Sender
-	if err := handshake.remoteEphemeral.SetBytes(msg.Ephemeral); err != nil {
+	if err := handshake.remoteEphemeral.SetBytes(ephPoint); err != nil {
 		return nil, fmt.Errorf("%v cannot hold the sender's ephemeral: %w: %w", peer, err, errRejected)
 	}
+	// Keep the sender's KEM encapsulation key (empty for a pure-DH suite) so
+	// CreateMessageResponse can encapsulate to it.
+	handshake.remoteEphemeralKEM = bytes.Clone(ephKEM)
 	if timestamp.After(handshake.lastTimestamp) {
 		handshake.lastTimestamp = timestamp
 	}
@@ -819,7 +882,22 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, *suit
 	if err != nil {
 		return nil, nil, wire.Layout{}, err
 	}
-	msg.Ephemeral = bytes.Clone(respEphemeral.Bytes())
+	// Hybrid suite: encapsulate to the initiator's KEM encapsulation key, kept
+	// from its initiation. The ciphertext rides in the ephemeral field after
+	// the classical point; the shared secret is mixed into the chain right
+	// after the classical ee, in that order. Skipped for a pure-DH suite.
+	var kemCiphertext, ssKEM []byte
+	if peerSuite.Ephemeral != nil {
+		ct, ss2, kerr := peerSuite.Ephemeral.Encapsulate(handshake.remoteEphemeralKEM)
+		if kerr != nil {
+			return nil, nil, wire.Layout{}, fmt.Errorf("encapsulating to the initiator's kem key: %w", kerr)
+		}
+		kemCiphertext = ct
+		ssKEM = ss2
+		defer setZero(ssKEM)
+	}
+
+	msg.Ephemeral = joinEphemeral(respEphemeral.Bytes(), kemCiphertext)
 	if err := handshake.mixHash(msg.Ephemeral); err != nil {
 		return nil, nil, wire.Layout{}, err
 	}
@@ -827,6 +905,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, *suit
 		return nil, nil, wire.Layout{}, err
 	}
 
+	// ee, classical half.
 	ss, err := handshake.localEphemeral.sharedSecret(kex, handshake.remoteEphemeral)
 	if err != nil {
 		return nil, nil, wire.Layout{}, err
@@ -838,6 +917,14 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, *suit
 	setZero(ss)
 	if err != nil {
 		return nil, nil, wire.Layout{}, err
+	}
+	// ee, post-quantum half: the ML-KEM secret, mixed right after the
+	// classical one. The order is load-bearing; the initiator mixes in the
+	// same order when it decapsulates (see DESIGN-2026-pq-hybrid-mlkem.md).
+	if ssKEM != nil {
+		if err := handshake.mixKey(ssKEM); err != nil {
+			return nil, nil, wire.Layout{}, err
+		}
 	}
 	ss, err = handshake.localEphemeral.sharedSecret(kex, handshake.remoteStatic)
 	if err != nil {
@@ -984,11 +1071,19 @@ func (device *Device) consumeMessageResponse(s *suite.Suite, msg *MessageRespons
 			return fmt.Errorf("mixing the responder's ephemeral into the chain key: %w", err)
 		}
 
+		// The classical point is the front of the field; a hybrid suite
+		// carries the responder's KEM ciphertext after it. The whole field was
+		// mixed into the transcript above; only the point is a DH public key.
+		ephPoint, ephKEM, perr := classicalPoint(s, msg.Ephemeral)
+		if perr != nil {
+			return perr
+		}
 		var msgEphemeralKey NoisePublicKey
-		if err := msgEphemeralKey.SetBytes(msg.Ephemeral); err != nil {
+		if err := msgEphemeralKey.SetBytes(ephPoint); err != nil {
 			return fmt.Errorf("the responder's ephemeral is unusable: %w: %w", err, errRejected)
 		}
 
+		// ee, classical half.
 		ss, err := handshake.localEphemeral.sharedSecret(s.KEX, msgEphemeralKey)
 		if err != nil {
 			return fmt.Errorf("ephemeral-ephemeral exchange with the responder's point: %w: %w", err, errRejected)
@@ -997,6 +1092,22 @@ func (device *Device) consumeMessageResponse(s *suite.Suite, msg *MessageRespons
 		setZero(ss)
 		if err != nil {
 			return fmt.Errorf("mixing the ephemeral-ephemeral secret into the chain key: %w", err)
+		}
+
+		// ee, post-quantum half: decapsulate the responder's ciphertext with
+		// the decapsulation key kept from this side's initiation, and mix the
+		// secret in the same order the responder did. Skipped for a pure-DH
+		// suite (s.Ephemeral is nil).
+		if s.Ephemeral != nil {
+			ssKEM, kerr := s.Ephemeral.Decapsulate(handshake.localEphemeralKEM, ephKEM)
+			if kerr != nil {
+				return fmt.Errorf("decapsulating the responder's kem ciphertext: %w: %w", kerr, errRejected)
+			}
+			kerr = mixKey(s.NewHMAC, chainKey, chainKey, ssKEM)
+			setZero(ssKEM)
+			if kerr != nil {
+				return fmt.Errorf("mixing the kem secret into the chain key: %w", kerr)
+			}
 		}
 
 		ss, err = device.staticIdentity.privateKey.sharedSecret(s.KEX, msgEphemeralKey)
