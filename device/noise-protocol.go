@@ -927,6 +927,13 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, *suit
 	// classical one. The order is load-bearing; the initiator mixes in the
 	// same order when it decapsulates (see DESIGN-2026-pq-hybrid-mlkem.md).
 	if ssKEM != nil {
+		// The KEM backend is a trust boundary: a secret of the wrong length
+		// would weaken the chain if mixed anyway, so check it against the
+		// length the suite declares before folding it in.
+		if len(ssKEM) != peerSuite.Ephemeral.SharedSecretSize() {
+			return nil, nil, wire.Layout{}, fmt.Errorf("kem secret is %d bytes, suite declares %d: %w",
+				len(ssKEM), peerSuite.Ephemeral.SharedSecretSize(), errAEADConstruction)
+		}
 		if err := handshake.mixKey(ssKEM); err != nil {
 			return nil, nil, wire.Layout{}, err
 		}
@@ -1107,6 +1114,13 @@ func (device *Device) consumeMessageResponse(s *suite.Suite, msg *MessageRespons
 			ssKEM, kerr := s.Ephemeral.Decapsulate(handshake.localEphemeralKEM, ephKEM)
 			if kerr != nil {
 				return fmt.Errorf("decapsulating the responder's kem ciphertext: %w: %w", kerr, errRejected)
+			}
+			// The KEM backend is a trust boundary; reject a wrong-length
+			// secret rather than mixing it and weakening the chain.
+			if len(ssKEM) != s.Ephemeral.SharedSecretSize() {
+				setZero(ssKEM)
+				return fmt.Errorf("kem secret is %d bytes, suite declares %d: %w",
+					len(ssKEM), s.Ephemeral.SharedSecretSize(), errRejected)
 			}
 			kerr = mixKey(s.NewHMAC, chainKey, chainKey, ssKEM)
 			setZero(ssKEM)
