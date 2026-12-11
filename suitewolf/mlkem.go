@@ -76,23 +76,27 @@ func (MLKEM512) GenerateKey() (dk, ek []byte, err error) {
 	}
 
 	ek = make([]byte, mlkem512EncapKeySize)
-	dk = make([]byte, mlkem512DecapKeySize)
-	// dk is the private decapsulation key, returned on success. Wipe it only on
-	// the error path, where a failed encode would otherwise leave a partial
-	// private key on the Go heap until collection.
+	// dkBuf is the private decapsulation key. It is held in a LOCAL, not the
+	// named return dk, because every error path below does `return nil, ...`,
+	// which sets the named return to nil before this defer runs; a defer that
+	// wiped the named return would then wipe nil and leave the partially
+	// encoded private key on the heap. The local still points at the buffer
+	// whatever is returned. This mirrors P256.GenerateKey's privBuf
+	// (WOLFGUARD-AGILITY-93b4.2).
+	dkBuf := make([]byte, mlkem512DecapKeySize)
 	defer func() {
 		if err != nil {
-			wcadapt.Zero(dk)
+			wcadapt.Zero(dkBuf)
 		}
 	}()
 
 	if ret := wolfSSL.Wc_MlKemKey_EncodePublicKey(&key, ek); ret != 0 {
 		return nil, nil, wcErr("Wc_MlKemKey_EncodePublicKey", ret)
 	}
-	if ret := wolfSSL.Wc_MlKemKey_EncodePrivateKey(&key, dk); ret != 0 {
+	if ret := wolfSSL.Wc_MlKemKey_EncodePrivateKey(&key, dkBuf); ret != 0 {
 		return nil, nil, wcErr("Wc_MlKemKey_EncodePrivateKey", ret)
 	}
-	return dk, ek, nil
+	return dkBuf, ek, nil
 }
 
 // Encapsulate produces a ciphertext and shared secret for a peer's
@@ -120,18 +124,20 @@ func (MLKEM512) Encapsulate(ek []byte) (ciphertext, ss []byte, err error) {
 	defer wolfSSL.Wc_FreeRng(&rng)
 
 	ciphertext = make([]byte, mlkem512CiphertextSize)
-	ss = make([]byte, mlkem512SharedSecretSize)
-	// ss is the agreed secret, returned on success; wipe it on the error path.
+	// ssBuf is held in a local, not the named return ss, so the error return
+	// below (`return nil, ...`) cannot detach it from this defer before the
+	// wipe runs (WOLFGUARD-AGILITY-93b4.2).
+	ssBuf := make([]byte, mlkem512SharedSecretSize)
 	defer func() {
 		if err != nil {
-			wcadapt.Zero(ss)
+			wcadapt.Zero(ssBuf)
 		}
 	}()
 
-	if ret := wolfSSL.Wc_MlKemKey_Encapsulate(&key, ciphertext, ss, &rng); ret != 0 {
+	if ret := wolfSSL.Wc_MlKemKey_Encapsulate(&key, ciphertext, ssBuf, &rng); ret != 0 {
 		return nil, nil, wcErr("Wc_MlKemKey_Encapsulate", ret)
 	}
-	return ciphertext, ss, nil
+	return ciphertext, ssBuf, nil
 }
 
 // Decapsulate recovers the shared secret from a ciphertext and the
@@ -156,15 +162,18 @@ func (MLKEM512) Decapsulate(dk, ciphertext []byte) (ss []byte, err error) {
 		return nil, wcErr("Wc_MlKemKey_DecodePrivateKey", ret)
 	}
 
-	ss = make([]byte, mlkem512SharedSecretSize)
+	// ssBuf is held in a local, not the named return ss, so the error return
+	// below cannot detach it from this defer before the wipe runs
+	// (WOLFGUARD-AGILITY-93b4.2).
+	ssBuf := make([]byte, mlkem512SharedSecretSize)
 	defer func() {
 		if err != nil {
-			wcadapt.Zero(ss)
+			wcadapt.Zero(ssBuf)
 		}
 	}()
 
-	if ret := wolfSSL.Wc_MlKemKey_Decapsulate(&key, ss, ciphertext, len(ciphertext)); ret != 0 {
+	if ret := wolfSSL.Wc_MlKemKey_Decapsulate(&key, ssBuf, ciphertext, len(ciphertext)); ret != 0 {
 		return nil, wcErr("Wc_MlKemKey_Decapsulate", ret)
 	}
-	return ss, nil
+	return ssBuf, nil
 }
