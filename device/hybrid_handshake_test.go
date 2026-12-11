@@ -2,22 +2,17 @@ package device
 
 import (
 	"testing"
-
-	"golang.zx2c4.com/wireguard/suite"
-	"golang.zx2c4.com/wireguard/suitewolf"
 )
 
 const hybridSuiteName = ":P-256+ML-KEM-512:HKDF-SHA-256:AEAD_AES_256_GCM"
 
 // registerHybridForTest makes the P-256+ML-KEM-512 suite resolvable. The ML-KEM
-// KEM is registered here rather than in suitewolf.Register because the
-// production registration (epic x2qj, issue 6) comes only after this handshake
-// code exists; until then the suite must not be acceptable on a real device.
-// The test registers it to prove the handshake works.
+// KEM is registered by suitewolf.Register alongside P-256, so this is just the
+// wolf backend; the explicit KEM registration that was here while the backend
+// did not yet register it is gone.
 func registerHybridForTest(t *testing.T) {
 	t.Helper()
 	registerWolfForTest()
-	suite.RegisterKEM(suitewolf.NameMLKEM512, suitewolf.MLKEM512{})
 }
 
 // TestHybridNoiseHandshake runs a full handshake under P-256+ML-KEM-512 and

@@ -94,6 +94,14 @@ func wcErr(op string, ret int) error {
 // Call it once, before any suite is resolved.
 func Register() {
 	suite.RegisterKEX(NameP256, P256{})
+	// ML-KEM-512, the post-quantum half of the hybrid key exchange
+	// P-256+ML-KEM-512. Registering it makes that hybrid name resolvable and
+	// so acceptable on a device; the handshake runs the hybrid ephemeral
+	// exchange for any suite whose Ephemeral KEM this provides. ML-KEM is FIPS
+	// 203 and P-256 is approved, so the hybrid belongs in this approved-only
+	// backend. Like every named suite it is not in the default accept set; a
+	// device opts in with accept_suite, exactly as for the SHA-384 suite.
+	suite.RegisterKEM(NameMLKEM512, MLKEM512{})
 	// Both MAC roles are the same HMAC at the hash's full width, which is
 	// what deployed wolfGuard does and what keeps mac1 and mac2 the length
 	// every peer in the field expects. A suite whose MAC is narrower than its
