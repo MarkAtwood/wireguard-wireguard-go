@@ -105,12 +105,29 @@ func TestHybridNoiseHandshake(t *testing.T) {
 	assertEqual(t, peer1.handshake.chainKey, peer2.handshake.chainKey)
 	assertEqual(t, peer1.handshake.hash, peer2.handshake.hash)
 
+	// The initiator (dev1, via peer2) holds the ML-KEM decapsulation key until
+	// the session is established. Capture the slice so we can check its backing
+	// array is scrubbed, not merely dropped, once BeginSymmetricSession runs.
+	initiatorDK := peer2.handshake.localEphemeralKEM
+	if len(initiatorDK) == 0 {
+		t.Fatal("the initiator held no ML-KEM decapsulation key; the hybrid path did not run")
+	}
+
 	// transport keys
 	if err := peer1.BeginSymmetricSession(); err != nil {
 		t.Fatal("BeginSymmetricSession peer1:", err)
 	}
 	if err := peer2.BeginSymmetricSession(); err != nil {
 		t.Fatal("BeginSymmetricSession peer2:", err)
+	}
+
+	// The decapsulation key must be wiped at session establishment, the same
+	// moment the classical ephemeral is cleared (WOLFGUARD-AGILITY-93b4.1).
+	if !isZero(initiatorDK) {
+		t.Error("the ML-KEM decapsulation key was not zeroed when the session began")
+	}
+	if peer2.handshake.localEphemeralKEM != nil {
+		t.Error("the decapsulation key field was not released at session establishment")
 	}
 	key1 := peer1.keypairs.next.Load()
 	key2 := peer2.keypairs.current

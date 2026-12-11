@@ -480,6 +480,11 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *
 		if kerr != nil {
 			return nil, nil, wire.Layout{}, fmt.Errorf("generating the hybrid kem key: %w", kerr)
 		}
+		// Wipe any decapsulation key left from a previous initiation on this
+		// handshake before replacing the slice; a retransmit re-runs this
+		// function, and reassigning the slice would orphan the old dk unwiped
+		// (WOLFGUARD-AGILITY-93b4.1).
+		setZero(handshake.localEphemeralKEM)
 		handshake.localEphemeralKEM = dk
 		kemEncapKey = ek
 	}
@@ -1266,6 +1271,15 @@ func (peer *Peer) BeginSymmetricSession() error {
 	setZero(handshake.chainKey)
 	setZero(handshake.hash) // Doesn't necessarily need to be zeroed. Could be used for something interesting down the line.
 	handshake.localEphemeral.clear()
+	// The hybrid ML-KEM decapsulation key is finished once the response has
+	// been consumed, so it is wiped here with the rest of the ephemeral state,
+	// the same moment localEphemeral is cleared. Leaving it would keep the
+	// harvest-now-decrypt-later secret this suite exists to protect on
+	// reclaimable heap for the whole session (WOLFGUARD-AGILITY-93b4.1). nil
+	// for a pure-DH suite, where setZero is a no-op.
+	setZero(handshake.localEphemeralKEM)
+	handshake.localEphemeralKEM = nil
+	handshake.remoteEphemeralKEM = nil
 	peer.handshake.state = handshakeZeroed
 
 	// create AEAD instances
