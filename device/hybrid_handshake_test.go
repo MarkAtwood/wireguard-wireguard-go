@@ -2,6 +2,8 @@ package device
 
 import (
 	"testing"
+
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 const hybridSuiteName = ":P-256+ML-KEM-512:HKDF-SHA-256:AEAD_AES_256_GCM"
@@ -114,4 +116,32 @@ func TestHybridNoiseHandshake(t *testing.T) {
 	key2 := peer2.keypairs.current
 	transportRoundTrip(t, key2, key1, 0, []byte("wireguard pq test message 1"))
 	transportRoundTrip(t, key1, key2, 1, []byte("wireguard pq test message 2"))
+}
+
+// TestHybridFitsMTU resolves the registered P-256+ML-KEM-512 suite and asserts
+// its handshake messages fit the IPv6 minimum MTU in one packet, which a suite
+// whose initiation exceeded 1280 would not. 48 bytes allows for the IPv6 and
+// UDP headers.
+func TestHybridFitsMTU(t *testing.T) {
+	registerHybridForTest(t)
+	var dev Device
+	dev.log = NewLogger(LogLevelSilent, "")
+	if err := dev.initSuites(); err != nil {
+		t.Fatalf("initSuites: %v", err)
+	}
+	s, err := dev.AcceptSuite([]byte(hybridSuiteName))
+	if err != nil {
+		t.Fatalf("AcceptSuite: %v", err)
+	}
+	layout, err := wire.LayoutFor(s)
+	if err != nil {
+		t.Fatalf("LayoutFor: %v", err)
+	}
+	const ipv6UDP = 48
+	if got := layout.InitiationSize(); got != 1046 || got+ipv6UDP >= 1280 {
+		t.Errorf("initiation = %d bytes (%d on the wire), want 1046 and under the 1280 MTU", got, got+ipv6UDP)
+	}
+	if got := layout.ResponseSize(); got != 925 || got+ipv6UDP >= 1280 {
+		t.Errorf("response = %d bytes (%d on the wire), want 925 and under the 1280 MTU", got, got+ipv6UDP)
+	}
 }
