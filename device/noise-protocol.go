@@ -387,27 +387,6 @@ func init() {
 	wolfSSL.Wc_RunAllCast_fips()
 }
 
-// CreateMessageInitiation builds an initiation under the peer's suite.
-//
-// Every length here is the suite's: the transcript and chaining key are its
-// hash length, the AEAD key its key length, the MAC fields its layout's. The
-// encrypted fields are whatever the AEAD returns rather than being copied into
-// a field of a size decided at compile time.
-//
-// The errors from mixing and key derivation are checked rather than discarded.
-// They were unreachable while every length was a constant; now a length
-// mismatch between a suite and its layout surfaces here, and a derivation that
-// silently failed would leave a zero key.
-//
-// The suite and layout are returned rather than left to be re-read. The caller
-// has to encode and MAC the message under the suite it was BUILT under, and
-// re-reading handshake.suite after this returns is a second lock acquisition:
-// an inbound initiation from the same peer calls setSuite in the gap, which is
-// exactly what a migration does. Two suites whose field geometries agree --
-// P-256 with AES-GCM-256 and P-256 with ChaCha20-Poly1305, both a 32 byte key
-// and a 16 byte tag -- would encode without error and go out MACed under one
-// suite's cookie key with the other's transcript, which cannot authenticate
-// (WOLFGUARD-AGILITY-ru33.25).
 // classicalPoint returns the classical Diffie-Hellman point at the front of a
 // wire ephemeral field. For a hybrid suite the field is the point followed by
 // the KEM half (an encapsulation key or a ciphertext); the point is what the
@@ -437,6 +416,27 @@ func joinEphemeral(point, kem []byte) []byte {
 	return field
 }
 
+// CreateMessageInitiation builds an initiation under the peer's suite.
+//
+// Every length here is the suite's: the transcript and chaining key are its
+// hash length, the AEAD key its key length, the MAC fields its layout's. The
+// encrypted fields are whatever the AEAD returns rather than being copied into
+// a field of a size decided at compile time.
+//
+// The errors from mixing and key derivation are checked rather than discarded.
+// They were unreachable while every length was a constant; now a length
+// mismatch between a suite and its layout surfaces here, and a derivation that
+// silently failed would leave a zero key.
+//
+// The suite and layout are returned rather than left to be re-read. The caller
+// has to encode and MAC the message under the suite it was BUILT under, and
+// re-reading handshake.suite after this returns is a second lock acquisition:
+// an inbound initiation from the same peer calls setSuite in the gap, which is
+// exactly what a migration does. Two suites whose field geometries agree --
+// P-256 with AES-GCM-256 and P-256 with ChaCha20-Poly1305, both a 32 byte key
+// and a 16 byte tag -- would encode without error and go out MACed under one
+// suite's cookie key with the other's transcript, which cannot authenticate
+// (WOLFGUARD-AGILITY-ru33.25).
 func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, *suite.Suite, wire.Layout, error) {
 	device.staticIdentity.RLock()
 	defer device.staticIdentity.RUnlock()
