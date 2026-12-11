@@ -56,11 +56,12 @@ The default build offers these primitives:
 
 | Field | Values |
 |---|---|
-| Key exchange | `P-256` |
+| Key exchange | `P-256`, `P-256+ML-KEM-512` |
 | Hash | `HKDF-SHA-256`, `HKDF-SHA-384` |
 | AEAD | `AEAD_AES_256_GCM` |
 
-A `stockinterop` build adds `X25519`, `HKDF-BLAKE2S-256` and
+`P-256+ML-KEM-512` is the post-quantum key exchange; see *Post-quantum*. A
+`stockinterop` build adds `X25519`, `HKDF-BLAKE2S-256` and
 `AEAD_CHACHA20_POLY1305`.
 
 A device's static key is on one curve, so one interface serves one curve: run
@@ -124,9 +125,14 @@ preshared-key orchestrator that performs its own post-quantum key exchange and
 sets and rolls the key for you. The protection above is unchanged; the
 orchestrator only removes the manual key management.
 
-An in-protocol ML-KEM key exchange, which would fold that step into the
-handshake itself, is planned but not yet available. The suite naming reserves
-hybrid names such as `P-256+ML-KEM-512` for it.
+For post-quantum protection without a preshared key, use the hybrid suite
+`:P-256+ML-KEM-512:HKDF-SHA-256:AEAD_AES_256_GCM`. It adds an ML-KEM-512 key
+encapsulation to the ephemeral exchange, so a session is confidential if either
+P-256 or ML-KEM holds. P-256 still does authentication, so this is post-quantum
+confidentiality, not authentication, the same guarantee the preshared key gives.
+Select it with `accept_suite` and `local_suite` as above; it is a FIPS-approved
+build (ML-KEM is FIPS 203). In this release it is implemented in wolfGuard-Go
+and interoperates between wolfGuard-Go peers.
 
 ## Building
 
