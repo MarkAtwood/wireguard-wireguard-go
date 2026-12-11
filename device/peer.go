@@ -8,11 +8,14 @@ package device
 import (
 	"container/list"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/suite"
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 type Peer struct {
@@ -24,6 +27,15 @@ type Peer struct {
 	txBytes           atomic.Uint64  // bytes send to peer (endpoint)
 	rxBytes           atomic.Uint64  // bytes received from peer
 	lastHandshakeNano atomic.Int64   // nano seconds since epoch
+
+	// suiteMu guards suite, layout and identifier. A nil suite means the peer
+	// follows the device's, which is every peer until an orchestrator pins one,
+	// and an empty identifier means the peer's far end answers under this
+	// device's own identifier, which is every peer until one is configured.
+	suiteMu    sync.RWMutex
+	suite      *suite.Suite
+	layout     wire.Layout
+	identifier []byte
 
 	endpoint struct {
 		sync.Mutex
@@ -91,9 +103,18 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
 	}
 
 	// pre-compute DH
+	//
+	// A new peer has no suite of its own yet, so this is the device's key
+	// exchange, which is also what suiteFor would return for it. SetSuite
+	// recomputes the secret if the peer is later moved.
 	handshake := &peer.handshake
 	handshake.mutex.Lock()
-	handshake.precomputedStaticStatic, _ = device.staticIdentity.privateKey.sharedSecret(pk)
+	ss, err := device.staticStatic(device.kex(), pk)
+	if err != nil {
+		handshake.mutex.Unlock()
+		return nil, fmt.Errorf("precomputing the shared secret for the new peer: %w", err)
+	}
+	handshake.precomputedStaticStatic = ss
 	handshake.remoteStatic = pk
 	handshake.mutex.Unlock()
 
@@ -152,7 +173,15 @@ func (peer *Peer) String() string {
 	//   return fmt.Sprintf("peer(%s)", abbreviatedKey)
 	//
 	// except that it is considerably more efficient.
-	src := peer.handshake.remoteStatic
+	src := peer.handshake.remoteStatic.Bytes()
+	if len(src) < 6 {
+		/* Too short to render; only reachable before a peer's key is set. */
+		return "peer(unknown)"
+	}
+	/* The trailing bytes are indexed from the end so this works for any
+	 * suite's key length. For a 32 byte key that is bytes 29, 30 and 31,
+	 * which is what this produced when the length was fixed. */
+	tail := len(src) - 3
 	b64 := func(input byte) byte {
 		return input + 'A' + byte(((25-int(input))>>8)&6) - byte(((51-int(input))>>8)&75) - byte(((61-int(input))>>8)&15) + byte(((62-int(input))>>8)&3)
 	}
@@ -163,10 +192,10 @@ func (peer *Peer) String() string {
 	b[first+1] = b64(((src[0] << 4) | (src[1] >> 4)) & 63)
 	b[first+2] = b64(((src[1] << 2) | (src[2] >> 6)) & 63)
 	b[first+3] = b64(src[2] & 63)
-	b[second+0] = b64(src[29] & 63)
-	b[second+1] = b64((src[30] >> 2) & 63)
-	b[second+2] = b64(((src[30] << 4) | (src[31] >> 4)) & 63)
-	b[second+3] = b64((src[31] << 2) & 63)
+	b[second+0] = b64(src[tail+0] & 63)
+	b[second+1] = b64((src[tail+1] >> 2) & 63)
+	b[second+2] = b64(((src[tail+1] << 4) | (src[tail+2] >> 4)) & 63)
+	b[second+3] = b64((src[tail+2] << 2) & 63)
 	return string(b)
 }
 
@@ -232,6 +261,20 @@ func (peer *Peer) ZeroAndFlushAll() {
 	handshake.mutex.Lock()
 	device.indexTable.Delete(handshake.localIndex)
 	handshake.Clear()
+	/* The static-static secret, which Clear deliberately does NOT touch
+	 * because it has to survive between handshakes.
+	 *
+	 * Here it does not: this runs from Stop, so the peer is going away for
+	 * good, and it is the longest-lived raw Diffie-Hellman output in the
+	 * process. It is the key input to the KDF2 that seals the initiation
+	 * timestamp, which is what authenticates the initiator, so leaving it on
+	 * recyclable heap lets anyone who can read this process's memory forge
+	 * initiations impersonating that peer.
+	 *
+	 * ExpireCurrentKeypairs also calls Clear and must NOT do this: that is a
+	 * rekey, not a removal, and the peer keeps handshaking. */
+	setZero(handshake.precomputedStaticStatic)
+	handshake.precomputedStaticStatic = nil
 	handshake.mutex.Unlock()
 
 	peer.FlushStagedPackets()

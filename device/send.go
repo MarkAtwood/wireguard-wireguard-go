@@ -6,7 +6,6 @@
 package device
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -14,11 +13,12 @@ import (
 	"sync"
 	"time"
 
-        wolfSSL "github.com/wolfssl/go-wolfssl"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/suite"
 	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 /* Outbound flow
@@ -118,17 +118,47 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
 
-	msg, err := peer.device.CreateMessageInitiation(peer)
+	/* The suite and layout come OUT of CreateMessageInitiation, under the lock
+	 * that built the message, rather than being read back afterwards.
+	 *
+	 * Reading them back was a second acquisition, and a RoutineHandshake
+	 * worker processing an inbound initiation from the SAME peer calls
+	 * setSuite in the gap -- which is precisely what a migration does, the
+	 * remote initiating in suite A while we initiate in suite B. Where the
+	 * field geometries differ the encode fails and the handshake is merely
+	 * lost; where they agree, as they do for two P-256 suites differing only
+	 * in AEAD, the encode SUCCEEDS and the message goes out MACed under A's
+	 * cookie key, carrying A's name, with B's transcript and chaining key.
+	 * Neither peer can authenticate it and both believe they sent something
+	 * well formed (WOLFGUARD-AGILITY-ru33.25). */
+	msg, s, layout, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to create initiation message: %v", peer, err)
 		return err
 	}
 
-	var buf [MessageInitiationSize]byte
-	writer := bytes.NewBuffer(buf[:0])
-	binary.Write(writer, binary.LittleEndian, msg)
-	packet := writer.Bytes()
-	peer.cookieGenerator.AddMacs(packet)
+	packet, err := layout.AppendInitiation(make([]byte, 0, layout.InitiationSize()), msg)
+	if err != nil {
+		peer.device.log.Errorf("%v - Failed to encode initiation message: %v", peer, err)
+		return err
+	}
+	if err := peer.cookieGenerator.AddMacs(s, packet); err != nil {
+		peer.device.log.Errorf("%v - Failed to mac initiation message: %v", peer, err)
+		return err
+	}
+
+	/* The name goes on after the MACs, because it sits outside both of them. It
+	 * needs no MAC: altering it in flight changes the initial chaining key, so
+	 * every key derived afterwards is wrong and the handshake fails to
+	 * authenticate. The two frozen constructions send no name and stay
+	 * byte-identical to what deploys today. */
+	if name := string(s.Name()); carriesWireName(name) {
+		packet, err = wire.AppendNameTail(packet, []byte(name))
+		if err != nil {
+			peer.device.log.Errorf("%v - Failed to append the handshake name: %v", peer, err)
+			return err
+		}
+	}
 
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
@@ -149,17 +179,25 @@ func (peer *Peer) SendHandshakeResponse() error {
 
 	peer.device.log.Verbosef("%v - Sending handshake response", peer)
 
-	response, err := peer.device.CreateMessageResponse(peer)
+	/* The responder answers in the suite the initiation arrived in, which the
+	 * handshake carries; the peer's configured suite can differ mid-migration.
+	 * Returned from CreateMessageResponse under the lock that built the
+	 * message, not re-read afterwards; see SendHandshakeInitiation. */
+	response, s, layout, err := peer.device.CreateMessageResponse(peer)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to create response message: %v", peer, err)
 		return err
 	}
 
-	var buf [MessageResponseSize]byte
-	writer := bytes.NewBuffer(buf[:0])
-	binary.Write(writer, binary.LittleEndian, response)
-	packet := writer.Bytes()
-	peer.cookieGenerator.AddMacs(packet)
+	packet, err := layout.AppendResponse(make([]byte, 0, layout.ResponseSize()), response)
+	if err != nil {
+		peer.device.log.Errorf("%v - Failed to encode response message: %v", peer, err)
+		return err
+	}
+	if err := peer.cookieGenerator.AddMacs(s, packet); err != nil {
+		peer.device.log.Errorf("%v - Failed to mac response message: %v", peer, err)
+		return err
+	}
 
 	err = peer.BeginSymmetricSession()
 	if err != nil {
@@ -179,21 +217,30 @@ func (peer *Peer) SendHandshakeResponse() error {
 	return err
 }
 
-func (device *Device) SendHandshakeCookie(initiatingElem *QueueHandshakeElement) error {
+/* SendHandshakeCookie takes the suite the denied packet was framed under, and
+ * that suite's layout, for two reasons that both come back to the same thing:
+ * the cookie's mac1 covers the denied packet and mac1's length is the suite's,
+ * and the reply the cookie goes into is framed from the suite's AEAD. Both are
+ * already in hand at the call site, so neither is re-derived here. */
+func (device *Device) SendHandshakeCookie(s *suite.Suite, layout wire.Layout, initiatingElem *QueueHandshakeElement) error {
 	device.log.Verbosef("Sending cookie response for denied handshake message for %v", initiatingElem.endpoint.DstToString())
 
 	sender := binary.LittleEndian.Uint32(initiatingElem.packet[4:8])
-	reply, err := device.cookieChecker.CreateReply(initiatingElem.packet, sender, initiatingElem.endpoint.DstToBytes())
+	reply, err := device.cookieChecker.CreateReply(s, initiatingElem.packet, sender, initiatingElem.endpoint.DstToBytes())
 	if err != nil {
 		device.log.Errorf("Failed to create cookie reply: %v", err)
 		return err
 	}
 
-	var buf [MessageCookieReplySize]byte
-	writer := bytes.NewBuffer(buf[:0])
-	binary.Write(writer, binary.LittleEndian, reply)
-	// TODO: allocation could be avoided
-	device.net.bind.Send([][]byte{writer.Bytes()}, initiatingElem.endpoint)
+	/* Allocated per reply rather than filled into a fixed buffer, because the
+	 * length is the suite's and no longer a constant. A responder only sends
+	 * these under load, and it has already spent a MAC and an AEAD by here. */
+	packet, err := layout.AppendCookieReply(nil, reply)
+	if err != nil {
+		device.log.Errorf("Failed to encode cookie reply: %v", err)
+		return err
+	}
+	device.net.bind.Send([][]byte{packet}, initiatingElem.endpoint)
 	return nil
 }
 
@@ -443,7 +490,12 @@ func calculatePaddingSize(packetSize, mtu int) int {
  */
 func (device *Device) RoutineEncryption(id int) {
 	var paddingZeros [PaddingMultiple]byte
-	var nonce [wolfSSL.AES_IV_SIZE]byte
+
+	/* One nonce buffer per worker, sized for the longest nonce any suite may
+	 * use and sliced per packet to the AEAD's own length. Only the counter
+	 * field is ever written, so every other byte stays zero for the life of
+	 * the worker, which is what the nonce layout requires. */
+	var nonce [MaxTransportNonceSize]byte
 
 	defer device.log.Verbosef("Routine: encryption worker %d - stopped", id)
 	device.log.Verbosef("Routine: encryption worker %d - started", id)
@@ -467,17 +519,30 @@ func (device *Device) RoutineEncryption(id int) {
 
 			// encrypt content and release to consumer
 
-			binary.LittleEndian.PutUint64(nonce[4:], elem.nonce)
+			aead := elem.keypair.send
+			counted := nonce[:aead.NonceSize()]
+			binary.LittleEndian.PutUint64(counted[TransportNonceCounterOffset:], elem.nonce)
 
-			aes := wolfSSL.Wc_AesAllocAligned()
-                        wolfSSL.Wc_AesInit(aes, nil, wolfSSL.INVALID_DEVID)
-                        wolfSSL.Wc_AesGcmSetKey(aes, elem.keypair.send[:], len(elem.keypair.send[:]))
-                        elem.packet, _ = wolfSSL.Wc_AesGcm_Appended_Tag_Encrypt(aes, elem.packet, elem.packet, nonce[:], nil)
-                        wolfSSL.Wc_AesFree(aes)
-			wolfSSL.Wc_AesFreeAllocAligned(aes)
+			/* The content offset of elem.buffer as the destination is the
+			 * documented way to encrypt in place: the packet sits there with
+			 * the rest of the buffer spare, so the ciphertext and tag land
+			 * where the plaintext was.
+			 *
+			 * It is written as elem.buffer's offset rather than
+			 * elem.packet[:0] because the two are not the same slice for a
+			 * keepalive, whose packet is nil. The offset is the one dst that
+			 * is right for both, and for a data packet it IS elem.packet[:0]
+			 * -- the same array, the same start -- which is the only
+			 * aliasing cipher.AEAD permits.
+			 *
+			 * A backend has to honour that to make it true. cipher.AEAD only
+			 * permits the aliasing; it does not require the implementation to
+			 * exploit it, and suitewolf went through a scratch buffer until
+			 * jd8h.7. Measure before trusting this comment on a new backend. */
+			sealed := aead.Seal(elem.buffer[MessageTransportHeaderSize:MessageTransportHeaderSize], counted, elem.packet, nil)
 
-                        elem.packet = append(header[:], elem.packet[:]...)
-                    }
+			elem.packet = frameSealed(elem.buffer, sealed)
+		}
 		elemsContainer.Unlock()
 	}
 }
@@ -546,4 +611,36 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 
 		peer.keepKeyFreshSending()
 	}
+}
+
+// frameSealed returns the datagram: the transport header followed by the
+// ciphertext, as one slice of buffer.
+//
+// The ciphertext is normally already there. RoutineEncryption seals with
+// buffer's content offset as the destination, which is the aliasing
+// cipher.AEAD permits, so all this has to do is widen the bounds to take in
+// the header.
+//
+// It used to be append(header, sealed...). For a data packet that is a
+// full-packet memmove with source and destination the same bytes: ~11 ns and
+// 1436 bytes of memory traffic per MTU-sized datagram, about 2% of the Seal,
+// for a copy that provably changes nothing (WOLFGUARD-AGILITY-ru33.1).
+//
+// The aliasing is checked rather than assumed. cipher.AEAD permits a backend
+// to encrypt in place; it does not require it, and suitewolf went through a
+// scratch buffer until jd8h.7. A backend that returns a fresh slice must
+// still be copied into place, or the header-inclusive slice would carry
+// whatever the buffer pool last left in those bytes out onto the wire.
+func frameSealed(buffer *[MaxMessageSize]byte, sealed []byte) []byte {
+	if len(sealed) > MaxMessageSize-MessageTransportHeaderSize {
+		// Unreachable: the AEAD's output is bounded by the padded packet plus
+		// a tag, both of which the queue sized against this buffer. Refusing
+		// to slice past the array beats a panic in a data-path worker if a
+		// future backend's Overhead and Seal ever disagree.
+		sealed = sealed[:MaxMessageSize-MessageTransportHeaderSize]
+	}
+	if len(sealed) > 0 && &sealed[0] == &buffer[MessageTransportHeaderSize] {
+		return buffer[:MessageTransportHeaderSize+len(sealed)]
+	}
+	return append(buffer[:MessageTransportHeaderSize], sealed...)
 }

@@ -6,17 +6,17 @@
 package device
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
 	"time"
 
-        wolfSSL "github.com/wolfssl/go-wolfssl"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/suite"
+	"golang.zx2c4.com/wireguard/wire"
 )
 
 type QueueHandshakeElement struct {
@@ -189,17 +189,17 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 			// otherwise it is a fixed size & handshake related packet
 
 			case MessageInitiationType:
-				if len(packet) != MessageInitiationSize {
+				if !device.acceptsInitiationSize(len(packet)) {
 					continue
 				}
 
 			case MessageResponseType:
-				if len(packet) != MessageResponseSize {
+				if !device.acceptsResponseSize(len(packet)) {
 					continue
 				}
 
 			case MessageCookieReplyType:
-				if len(packet) != MessageCookieReplySize {
+				if !device.acceptsCookieReplySize(len(packet)) {
 					continue
 				}
 
@@ -237,7 +237,9 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 }
 
 func (device *Device) RoutineDecryption(id int) {
-	var nonce [wolfSSL.AES_IV_SIZE]byte
+	/* See RoutineEncryption: one buffer per worker, sliced to the AEAD's nonce
+	 * length, with only the counter field ever written. */
+	var nonce [MaxTransportNonceSize]byte
 
 	defer device.log.Verbosef("Routine: decryption worker %d - stopped", id)
 	device.log.Verbosef("Routine: decryption worker %d - started", id)
@@ -251,22 +253,22 @@ func (device *Device) RoutineDecryption(id int) {
 			// decrypt and release to consumer
 			elem.counter = binary.LittleEndian.Uint64(counter)
 			// copy counter to nonce
-			binary.LittleEndian.PutUint64(nonce[0x4:0xc], elem.counter)
+			aead := elem.keypair.receive
+			counted := nonce[:aead.NonceSize()]
+			binary.LittleEndian.PutUint64(counted[TransportNonceCounterOffset:], elem.counter)
 
-			aes := wolfSSL.Wc_AesAllocAligned()
-                        wolfSSL.Wc_AesInit(aes, nil, wolfSSL.INVALID_DEVID)
-                        wolfSSL.Wc_AesGcmSetKey(aes, elem.keypair.receive[:], len(elem.keypair.receive[:]))
-                        ret := wolfSSL.Wc_AesGcm_Appended_Tag_Decrypt(aes, content, content, nonce[:], nil)
-                        wolfSSL.Wc_AesFree(aes)
-			wolfSSL.Wc_AesFreeAllocAligned(aes)
-
-			if ret < 0 {
+			_, err := aead.Open(content[:0], counted, content, nil)
+			if err != nil {
 				elem.packet = nil
 			} else {
-                            elem.packet = elem.packet[wolfSSL.AES_BLOCK_SIZE:]
-                            elem.packet = elem.packet[:len(elem.packet) - wolfSSL.AES_BLOCK_SIZE]
-                        }
-                    }
+				/* Two different lengths come off the packet, and they were
+				 * previously the same constant only because both happen to be
+				 * 16: the header at the front, and the AEAD's tag at the
+				 * back. */
+				elem.packet = elem.packet[MessageTransportOffsetContent:]
+				elem.packet = elem.packet[:len(elem.packet)-aead.Overhead()]
+			}
+		}
 		elemsContainer.Unlock()
 	}
 }
@@ -282,25 +284,37 @@ func (device *Device) RoutineHandshake(id int) {
 
 	for elem := range device.queue.handshake.c {
 
+		/* The suite and layout the inbound packet was framed under, resolved
+		 * once from its length and then used for every step: mac1, mac2, the
+		 * cookie reply and the message itself. Declared here because a goto
+		 * cannot jump over a declaration in the same block. */
+		var (
+			elemSuite  *suite.Suite
+			elemLayout wire.Layout
+			ok         bool
+		)
+
 		// handle cookie fields and ratelimiting
 
 		switch elem.msgType {
 
 		case MessageCookieReplyType:
 
-			// unmarshal packet
-
-			var reply MessageCookieReply
-			reader := bytes.NewReader(elem.packet)
-			err := binary.Read(reader, binary.LittleEndian, &reply)
-			if err != nil {
-				device.log.Verbosef("Failed to decode cookie reply")
+			/* The index comes out of the packet before the suite is known,
+			 * which is the opposite order from an initiation and is what makes
+			 * a cookie reply routable at all. Its length cannot select a suite,
+			 * since two suites can frame a reply of the same size, but it does
+			 * not have to: the reply names the index its recipient chose, so
+			 * the recipient reaches the suite through the peer. */
+			receiver, ok := wire.CookieReplyReceiver(elem.packet)
+			if !ok {
+				device.log.Verbosef("Cookie reply too short to carry an index")
 				goto skip
 			}
 
 			// lookup peer from index
 
-			entry := device.indexTable.Lookup(reply.Receiver)
+			entry := device.indexTable.Lookup(receiver)
 
 			if entry.peer == nil {
 				goto skip
@@ -310,7 +324,21 @@ func (device *Device) RoutineHandshake(id int) {
 
 			if peer := entry.peer; peer.isRunning.Load() {
 				device.log.Verbosef("Receiving cookie response from %s", elem.endpoint.DstToString())
-				if !peer.cookieGenerator.ConsumeReply(&reply) {
+				/* The cookie was encrypted under the suite of the handshake
+				 * that provoked it, which is the one this peer has in force.
+				 * That suite's layout is also how the reply is framed, so it
+				 * decodes the packet as well as decrypting the cookie. */
+				s, layout := peer.handshake.suiteInForce()
+				if s == nil {
+					device.log.Verbosef("Cookie response for a peer with no handshake in flight")
+					goto skip
+				}
+				reply, err := layout.ParseCookieReply(elem.packet)
+				if err != nil {
+					device.log.Verbosef("Failed to decode cookie reply: %v", err)
+					goto skip
+				}
+				if !peer.cookieGenerator.ConsumeReply(s, reply) {
 					device.log.Verbosef("Could not decrypt invalid cookie response")
 				}
 			}
@@ -319,9 +347,51 @@ func (device *Device) RoutineHandshake(id int) {
 
 		case MessageInitiationType, MessageResponseType:
 
+			/* Which suite framed this packet is settled before anything about it
+			 * is authenticated, because mac1's own length is a property of that
+			 * suite. The same suite is then used to parse and consume the
+			 * message below, so the packet cannot be MAC'd under one suite and
+			 * decoded under another.
+			 *
+			 * It is told, not guessed. An initiation carries its suite's name,
+			 * since it is the one handshake message with no index to resolve: it
+			 * creates the association every other message looks up. A response
+			 * names the index its recipient chose, so its suite comes from that
+			 * handshake, exactly as a cookie reply's comes from the peer it
+			 * names. Length selects a suite in one place only, between the two
+			 * frozen nameless constructions, and that set cannot grow. */
+			if elem.msgType == MessageInitiationType {
+				var body []byte
+				elemSuite, elemLayout, body, ok = device.suiteForInitiation(elem.packet)
+				if ok {
+					/* Everything downstream sees exactly the message the suite
+					 * framed. The name is transport framing outside mac1 and
+					 * mac2, and is already spent: resolution matched it byte for
+					 * byte against the accepted name whose hash seeds the
+					 * transcript. Stripping it in flight therefore cannot move a
+					 * peer to another suite, only make the handshake fail. */
+					elem.packet = body
+				}
+			} else {
+				elemSuite, elemLayout, ok = device.suiteForResponsePacket(elem.packet)
+			}
+			if !ok {
+				/* Verbosef, not Errorf. This is reached before the rate
+				 * limiter and before CheckMAC1, so an off-path sender needs
+				 * no key material and no valid MAC to produce it: datagrams
+				 * of an accepted length whose name tail matches nothing, or
+				 * a response carrying an unknown index, each yield one line.
+				 * Errorf is unconditional in every deployment, so that was a
+				 * log an unauthenticated sender could pace. Every other
+				 * packet rejection in this function is Verbosef, including
+				 * the invalid-mac1 line immediately below. */
+				device.log.Verbosef("Could not resolve the suite of a %d byte handshake message", len(elem.packet))
+				goto skip
+			}
+
 			// check mac fields and maybe ratelimit
 
-			if !device.cookieChecker.CheckMAC1(elem.packet) {
+			if !device.cookieChecker.CheckMAC1(elemSuite, elem.packet) {
 				device.log.Verbosef("Received packet with invalid mac1")
 				goto skip
 			}
@@ -332,8 +402,8 @@ func (device *Device) RoutineHandshake(id int) {
 
 				// verify MAC2 field
 
-				if !device.cookieChecker.CheckMAC2(elem.packet, elem.endpoint.DstToBytes()) {
-					device.SendHandshakeCookie(&elem)
+				if !device.cookieChecker.CheckMAC2(elemSuite, elem.packet, elem.endpoint.DstToBytes()) {
+					device.SendHandshakeCookie(elemSuite, elemLayout, &elem)
 					goto skip
 				}
 
@@ -356,17 +426,19 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// unmarshal
 
-			var msg MessageInitiation
-			reader := bytes.NewReader(elem.packet)
-			err := binary.Read(reader, binary.LittleEndian, &msg)
+			/* Errorf for the same reason as the response branch below:
+			 * suiteForInitiation has already matched the body against the
+			 * resolved suite's framing, so a decode failure here is an
+			 * inconsistency in this build, not a packet. */
+			msg, err := elemLayout.ParseInitiation(elem.packet)
 			if err != nil {
-				device.log.Errorf("Failed to decode initiation message")
+				device.log.Errorf("Failed to decode initiation message: %v", err)
 				goto skip
 			}
 
 			// consume initiation
 
-			peer := device.ConsumeMessageInitiation(&msg)
+			peer := device.ConsumeMessageInitiation(elemSuite, msg)
 			if peer == nil {
 				device.log.Verbosef("Received invalid initiation message from %s", elem.endpoint.DstToString())
 				goto skip
@@ -389,17 +461,21 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// unmarshal
 
-			var msg MessageResponse
-			reader := bytes.NewReader(elem.packet)
-			err := binary.Read(reader, binary.LittleEndian, &msg)
+			/* Errorf is correct here, unlike the resolution failures above:
+			 * ParseResponse fails on nothing but length, and
+			 * suiteForResponsePacket has already checked the packet against
+			 * the resolved suite's own ResponseSize, so reaching this means
+			 * the layout and the parser disagree, which is our defect rather
+			 * than anything a sender can produce. */
+			msg, err := elemLayout.ParseResponse(elem.packet)
 			if err != nil {
-				device.log.Errorf("Failed to decode response message")
+				device.log.Errorf("Failed to decode response message: %v", err)
 				goto skip
 			}
 
 			// consume response
 
-			peer := device.ConsumeMessageResponse(&msg)
+			peer := device.ConsumeMessageResponse(elemSuite, msg)
 			if peer == nil {
 				device.log.Verbosef("Received invalid response message from %s", elem.endpoint.DstToString())
 				goto skip

@@ -71,8 +71,7 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 		buf.WriteByte('\n')
 	}
 
-
-        func() {
+	func() {
 		// lock required resources
 
 		device.net.RLock()
@@ -84,10 +83,34 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 		device.peers.RLock()
 		defer device.peers.RUnlock()
 
+		/* Read HERE, inside the block, not hoisted above every lock.
+		 *
+		 * It was hoisted on the rationale that holding none of the locks at
+		 * once leaves no order to get wrong. That protection was not real:
+		 * the deviceIdentifier call below takes device.suites.RLock from
+		 * inside this same block anyway, so the hoist bought nothing for the
+		 * identifier while suggesting to the next editor that a suites-lock
+		 * call here is protected.
+		 *
+		 * It also cost the only thing making the accept set and the rest of
+		 * the dump mutually consistent. This block holds
+		 * staticIdentity.RLock, which excludes UnacceptSuite because that
+		 * takes staticIdentity.Lock -- but a read taken BEFORE that lock is
+		 * acquired sits outside the exclusion. An UnacceptSuite(B) landing in
+		 * the window produced a dump naming accept_suite=B for a suite the
+		 * device no longer accepted, and re-applying that dump resurrected
+		 * the retired suite: the round trip ReplaceSuites' own doc calls
+		 * unacceptable (WOLFGUARD-AGILITY-ru33.30).
+		 *
+		 * Order-legal: device.suites is the innermost documented level and
+		 * peers sits above it, which is the same nesting the
+		 * deviceIdentifier call below already performs. */
+		acceptedSuites, localSuite := device.suiteConfig()
+
 		// serialize device related values
 
 		if !device.staticIdentity.privateKey.IsZero() {
-                    keyf("private_key", ([]byte)(device.staticIdentity.privateKey[:]))
+			keyf("private_key", ([]byte)(device.staticIdentity.privateKey.Bytes()))
 		}
 
 		if device.net.port != 0 {
@@ -98,12 +121,50 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 			sendf("fwmark=%d", device.net.fwmark)
 		}
 
+		/* The identifier before the accept set, because accepting a suite
+		 * derives its initial state from the identifier in force. Read back in
+		 * the other order, re-applying the configuration would derive every
+		 * suite's state from the identifier that happened to be there first. */
+		sendf("identifier=%s", device.deviceIdentifier())
+
+		/* Stated as a replacement, not an addition. initSuites seeds the
+		 * deployed suite on every NewDevice and the set path is additive, so
+		 * without this line a dump that omits a retired suite would not
+		 * retire it on the way back in. */
+		sendf("replace_suites=true")
+
+		/* The accept set before the suite this device initiates with, because
+		 * that is the order the set operation needs them in: a local suite is
+		 * only settable once it is accepted. */
+		for _, name := range acceptedSuites {
+			sendf("accept_suite=%s", name)
+		}
+		if localSuite != "" {
+			sendf("local_suite=%s", localSuite)
+		}
+
 		for _, peer := range device.peers.keyMap {
 			// Serialize peer state.
 			peer.handshake.mutex.RLock()
-                        keyf("public_key", ([]byte)(peer.handshake.remoteStatic[:]))
-                        keyf("preshared_key", ([]byte)(peer.handshake.presharedKey[:]))
+			keyf("public_key", ([]byte)(peer.handshake.remoteStatic.Bytes()))
+			keyf("preshared_key", ([]byte)(peer.handshake.presharedKey[:]))
 			peer.handshake.mutex.RUnlock()
+			peer.suiteMu.RLock()
+			pinned := peer.suite
+			peer.suiteMu.RUnlock()
+			/* Only a pinned suite is reported. A peer with none follows the
+			 * device's, and naming it here would turn the default into a
+			 * pin the moment the configuration was read back. */
+			if pinned != nil {
+				sendf("suite=%s", pinned.Name())
+			}
+			/* As with the suite, only a configured identifier is reported. A
+			 * peer with none shares this device's, and naming it here would
+			 * turn that default into a pin as soon as the configuration was
+			 * read back and re-applied. */
+			if id := peer.identifierFor(); len(id) != 0 {
+				sendf("peer_identifier=%s", id)
+			}
 			sendf("protocol_version=1")
 			peer.endpoint.Lock()
 			if peer.endpoint.val != nil {
@@ -204,7 +265,14 @@ func (device *Device) handleDeviceLine(key, value string) error {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set private_key: %w", err)
 		}
 		device.log.Verbosef("UAPI: Updating private key")
-		device.SetPrivateKey(sk)
+		/* Reported, not discarded. SetPrivateKey fails whenever the key
+		 * cannot serve this device's local suite -- a 48 byte P-384 scalar
+		 * against a P-256 local suite, for instance -- and throwing the error
+		 * away left private_key= answering success while the device kept no
+		 * key at all, which then surfaced as every handshake failing. */
+		if err := device.SetPrivateKey(sk); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set private_key: %w", err)
+		}
 
 	case "listen_port":
 		port, err := strconv.ParseUint(value, 10, 16)
@@ -233,6 +301,37 @@ func (device *Device) handleDeviceLine(key, value string) error {
 		if err := device.BindSetMark(uint32(mark)); err != nil {
 			return ipcErrorf(ipc.IpcErrorPortInUse, "failed to update fwmark: %w", err)
 		}
+
+	case "identifier":
+		device.log.Verbosef("UAPI: Setting this device's identifier to %q", value)
+		if err := device.SetIdentifier([]byte(value)); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set identifier to %q: %w", value, err)
+		}
+
+	case "accept_suite":
+		device.log.Verbosef("UAPI: Accepting suite %q", value)
+		if _, err := device.AcceptSuite([]byte(value)); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to accept suite %q: %w", value, err)
+		}
+
+	case "unaccept_suite":
+		device.log.Verbosef("UAPI: No longer accepting suite %q", value)
+		if err := device.UnacceptSuite(value); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to stop accepting suite %q: %w", value, err)
+		}
+
+	case "local_suite":
+		device.log.Verbosef("UAPI: Initiating with suite %q", value)
+		if err := device.SetLocalSuite(value); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set local_suite to %q: %w", value, err)
+		}
+
+	case "replace_suites":
+		if value != "true" {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set replace_suites, invalid value: %v", value)
+		}
+		device.log.Verbosef("UAPI: Replacing the accept set")
+		device.ReplaceSuites()
 
 	case "replace_peers":
 		if value != "true" {
@@ -336,6 +435,56 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set preshared key: %w", err)
+		}
+
+	case "suite":
+		device.log.Verbosef("%v - UAPI: Updating suite", peer.Peer)
+
+		/* Resolved out of the accept set rather than the registry, so a peer
+		 * cannot be moved onto a suite this device would be unable to route
+		 * the response to its own initiation back from. */
+		s, ok := device.acceptedSuite(value)
+		if !ok {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set peer suite to %q: %w", value, errSuiteNotAccepted)
+		}
+		if peer.dummy {
+			return nil
+		}
+		if err := peer.SetSuite(s); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set peer suite: %w", err)
+		}
+
+	/* peer_identifier, not identifier.
+	 *
+	 * Dispatch between the device and peer sections is positional -- the
+	 * first public_key= line flips it -- and every other key is valid in
+	 * exactly one section, so a misplaced line is an error rather than a
+	 * silent retarget. Spelling this one the same as the device's would have
+	 * made it the first key valid in both with a different meaning, so an
+	 * operator appending identifier=... to the end of a config file would
+	 * have pinned the last peer instead of setting the device, with no error
+	 * and nothing in the log to tell the two apart.
+	 *
+	 * Renamed while nothing consumed it: the key is read by no other
+	 * implementation -- the kernel carries the identifier as a per-suite
+	 * compile-time constant and wg-fips and the rig never send it -- so the
+	 * cost of the distinct spelling is zero today and rises once anything
+	 * does. */
+	case "peer_identifier":
+		device.log.Verbosef("%v - UAPI: Updating the peer's identifier", peer.Peer)
+
+		/* The identifier of this peer's far end, which is what this device
+		 * begins a transcript with when it initiates to it. Validated before
+		 * the dummy check so that a malformed value is refused whether or not
+		 * the peer is a placeholder, which is how the suite line behaves. */
+		if len(value) == 0 {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set peer identifier: %w", errEmptyIdentifier)
+		}
+		if peer.dummy {
+			return nil
+		}
+		if err := peer.SetIdentifier([]byte(value)); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set peer identifier: %w", err)
 		}
 
 	case "endpoint":
