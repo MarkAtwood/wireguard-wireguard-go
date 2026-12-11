@@ -66,9 +66,22 @@ var (
 
 // Layout is the set of suite-dependent field sizes for one suite.
 type Layout struct {
+	// PublicKeySize is the length of a public key as a field: the static
+	// identity key sealed in an initiation, and, for a pure Diffie-Hellman
+	// suite, the ephemeral as well. A hybrid suite's ephemeral is larger and
+	// differs between the two messages; see the two KEM sizes below and
+	// initiationEphemeralSize / responseEphemeralSize.
 	PublicKeySize int
-	AEADOverhead  int
-	MACSize       int
+	// EphemeralKEMEncapSize and EphemeralKEMCiphertextSize are the wire lengths
+	// the hybrid ephemeral KEM adds to the P-256 point in each direction: the
+	// initiation carries the KEM encapsulation key, the response the KEM
+	// ciphertext. Both are zero for a pure Diffie-Hellman suite, which makes
+	// the ephemeral field the plain PublicKeySize in both directions.
+	// See DESIGN-2026-pq-hybrid-mlkem.md.
+	EphemeralKEMEncapSize      int
+	EphemeralKEMCiphertextSize int
+	AEADOverhead               int
+	MACSize                    int
 	// CookieNonceSize is the nonce length of the suite's COOKIE AEAD, which is
 	// not always the handshake AEAD's.
 	//
@@ -116,9 +129,25 @@ func LayoutFor(s *suite.Suite) (Layout, error) {
 		return Layout{}, fmt.Errorf("constructing the suite's cookie aead to read its nonce: %w", err)
 	}
 
+	// A hybrid suite's ephemeral exchange adds a KEM. Its encapsulation key
+	// rides in the initiation and its ciphertext in the response, so the two
+	// messages' ephemeral fields differ in length for the first time. A pure
+	// Diffie-Hellman suite has no Ephemeral KEM and both sizes stay zero.
+	var encapSize, ciphertextSize int
+	if s.Ephemeral != nil {
+		encapSize = s.Ephemeral.EncapsulationKeySize()
+		ciphertextSize = s.Ephemeral.CiphertextSize()
+		if encapSize <= 0 || ciphertextSize <= 0 {
+			return Layout{}, fmt.Errorf("hybrid kem reports encap %d, ciphertext %d: %w",
+				encapSize, ciphertextSize, ErrLayout)
+		}
+	}
+
 	l := Layout{
-		PublicKeySize: s.KEX.PublicKeySize(),
-		AEADOverhead:  aead.Overhead(),
+		PublicKeySize:              s.KEX.PublicKeySize(),
+		EphemeralKEMEncapSize:      encapSize,
+		EphemeralKEMCiphertextSize: ciphertextSize,
+		AEADOverhead:               aead.Overhead(),
 		// From the suite, not from the hash. The two differ in stock
 		// WireGuard, and taking it from the hash is what frames a 180 byte
 		// initiation where stock frames 148.
@@ -145,6 +174,14 @@ func LayoutFor(s *suite.Suite) (Layout, error) {
 func (l Layout) staticSize() int    { return l.PublicKeySize + l.AEADOverhead }
 func (l Layout) timestampSize() int { return timestampPlaintextSize + l.AEADOverhead }
 func (l Layout) emptySize() int     { return l.AEADOverhead }
+
+// initiationEphemeralSize and responseEphemeralSize are the ephemeral field's
+// length in each message. They are the plain public key for a pure
+// Diffie-Hellman suite (the two KEM sizes are zero) and the point plus the
+// KEM's encapsulation key or ciphertext for a hybrid, which is the first case
+// where the two directions differ.
+func (l Layout) initiationEphemeralSize() int { return l.PublicKeySize + l.EphemeralKEMEncapSize }
+func (l Layout) responseEphemeralSize() int   { return l.PublicKeySize + l.EphemeralKEMCiphertextSize }
 
 // timestampPlaintextSize is the tai64n timestamp length. It does not vary by
 // suite, so it stays a constant here rather than becoming a layout field.
@@ -175,12 +212,12 @@ func (l Layout) CookieSize() int { return l.MACSize }
 
 // InitiationSize is the encoded length of a handshake initiation.
 func (l Layout) InitiationSize() int {
-	return 4 + 4 + l.PublicKeySize + l.staticSize() + l.timestampSize() + 2*l.MACSize
+	return 4 + 4 + l.initiationEphemeralSize() + l.staticSize() + l.timestampSize() + 2*l.MACSize
 }
 
 // ResponseSize is the encoded length of a handshake response.
 func (l Layout) ResponseSize() int {
-	return 4 + 4 + 4 + l.PublicKeySize + l.emptySize() + 2*l.MACSize
+	return 4 + 4 + 4 + l.responseEphemeralSize() + l.emptySize() + 2*l.MACSize
 }
 
 // CookieReplySize is the encoded length of a cookie reply.
@@ -274,7 +311,7 @@ func (l Layout) AppendInitiation(dst []byte, m *Initiation) ([]byte, error) {
 	dst = binary.LittleEndian.AppendUint32(dst, m.Type)
 	dst = binary.LittleEndian.AppendUint32(dst, m.Sender)
 	return appendFields(dst, []field{
-		{"ephemeral", m.Ephemeral, l.PublicKeySize},
+		{"ephemeral", m.Ephemeral, l.initiationEphemeralSize()},
 		{"static", m.Static, l.staticSize()},
 		{"timestamp", m.Timestamp, l.timestampSize()},
 		{"mac1", m.MAC1, l.MACSize},
@@ -301,7 +338,7 @@ func (l Layout) ParseInitiation(b []byte) (*Initiation, error) {
 		Sender: binary.LittleEndian.Uint32(owned[4:8]),
 	}
 	off := 8
-	m.Ephemeral, off = cut(owned, off, l.PublicKeySize)
+	m.Ephemeral, off = cut(owned, off, l.initiationEphemeralSize())
 	m.Static, off = cut(owned, off, l.staticSize())
 	m.Timestamp, off = cut(owned, off, l.timestampSize())
 	m.MAC1, off = cut(owned, off, l.MACSize)
@@ -367,7 +404,7 @@ func (l Layout) AppendResponse(dst []byte, m *Response) ([]byte, error) {
 	dst = binary.LittleEndian.AppendUint32(dst, m.Sender)
 	dst = binary.LittleEndian.AppendUint32(dst, m.Receiver)
 	return appendFields(dst, []field{
-		{"ephemeral", m.Ephemeral, l.PublicKeySize},
+		{"ephemeral", m.Ephemeral, l.responseEphemeralSize()},
 		{"empty", m.Empty, l.emptySize()},
 		{"mac1", m.MAC1, l.MACSize},
 		{"mac2", m.MAC2, l.MACSize},
@@ -389,7 +426,7 @@ func (l Layout) ParseResponse(b []byte) (*Response, error) {
 		Receiver: binary.LittleEndian.Uint32(owned[8:12]),
 	}
 	off := 12
-	m.Ephemeral, off = cut(owned, off, l.PublicKeySize)
+	m.Ephemeral, off = cut(owned, off, l.responseEphemeralSize())
 	m.Empty, off = cut(owned, off, l.emptySize())
 	m.MAC1, off = cut(owned, off, l.MACSize)
 	m.MAC2, _ = cut(owned, off, l.MACSize)
