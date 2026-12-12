@@ -1,4 +1,0 @@
-[submodule "third_party/go-wolfssl"]
-	path = third_party/go-wolfssl
-	url = https://github.com/MarkAtwood/wolfssl-go-wolfssl
-	branch = pinned-for-wolfguard
